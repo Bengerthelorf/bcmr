@@ -33,6 +33,17 @@ class ShellIntegrationTests(unittest.TestCase):
     def generate(self, *args):
         return subprocess.check_output([str(BCMR), "init", "zsh", *args], env=self.env, text=True)
 
+    def test_completions_fit_a_one_mib_main_stack(self):
+        for shell, marker in [("powershell", "Register-ArgumentCompleter"), ("zsh", "_bcmr_with_remote()")]:
+            with self.subTest(shell=shell):
+                result = subprocess.run(
+                    ["/bin/sh", "-c", 'ulimit -c 0 && ulimit -s 1024 && exec "$@"',
+                     "stack-test", str(BCMR), "completions", shell],
+                    env=self.env, cwd=self.root, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count(marker), 1)
+                self.assertIn("__complete-remote", result.stdout)
+
     def run_zsh(self, script):
         result = subprocess.run([ZSH, "-f", "-c", script], env=self.env,
                                 capture_output=True, text=True, timeout=20, cwd=self.root)

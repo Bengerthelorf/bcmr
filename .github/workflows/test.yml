@@ -180,7 +180,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $output = cargo run -- completions powershell 2>$null
+          $output = cargo run --locked --quiet -- completions powershell
+          if ($LASTEXITCODE -ne 0) { throw "Completion generation failed with exit code $LASTEXITCODE" }
           if (-not $output) { throw "Empty completion output" }
 
           $regCount = ($output | Select-String "Register-ArgumentCompleter").Count

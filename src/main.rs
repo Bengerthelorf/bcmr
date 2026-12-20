@@ -384,7 +384,7 @@ async fn run(mut cli: cli::Cli) -> Result<()> {
             print,
             uninstall,
         } => {
-            let mut cmd = build_completion_command();
+            let mut cmd = tokio::task::spawn_blocking(build_completion_command).await?;
             let mut buf = Vec::new();
             clap_complete::generate(*shell, &mut cmd, "bcmr", &mut buf);
             let base = String::from_utf8(buf).expect("clap generated invalid UTF-8");
