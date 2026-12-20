@@ -12,7 +12,9 @@ import unittest
 import star_copy_test as fixture
 
 SFTP_SERVER = next((str(p) for p in (Path('/usr/libexec/sftp-server'),
-                                    Path('/usr/lib/openssh/sftp-server')) if p.is_file()), None)
+                                    Path('/usr/lib/openssh/sftp-server'),
+                                    Path('/usr/lib/ssh/sftp-server'),
+                                    Path('/opt/homebrew/libexec/sftp-server')) if p.is_file()), None)
 
 
 @unittest.skipUnless(os.name == 'posix', 'requires POSIX shell')
@@ -34,6 +36,11 @@ class CompositeTransferTests(unittest.TestCase):
         self.assert_ok(self.run_bcmr('copy', '-V', 'fixture:source.txt', 'second:new/landed.txt'))
         self.assertEqual((self.second / 'new/landed.txt').read_text(), source.read_text())
         self.assertTrue(source.exists())
+
+    def test_verified_relay_rejects_changed_source_before_publish(self):
+        fixture.assert_inflight_rewrite_refused(
+            self, self.home / 'raw', 'fixture:raw', 'second:landed')
+        self.assertEqual(list(self.second.iterdir()), [])
 
     def test_recursive_relay_with_exclusion_and_preserved_links(self):
         self.put(self.home, 'tree/keep/data', 'selected')
@@ -159,6 +166,28 @@ if subsystem and words[-1] == 'sftp':
 sys.stderr.write('This service allows sftp connections only.\\n'); sys.exit(1)
 ''')
 
+    def test_verified_sftp_rejects_changed_source_in_both_directions(self):
+        original = self.put(self.dest, 'landed', 'old destination')
+        for upload in (True, False):
+            with self.subTest(upload=upload):
+                source = (self.local if upload else self.home) / 'raw'
+                operands = [source, 'fixture:landed'] if upload else ['fixture:raw', original]
+                event = fixture.assert_inflight_rewrite_refused(self, source, *operands)
+                self.assertEqual(event['backend'], 'sftp')
+                self.assertEqual(original.read_text(), 'old destination')
+                self.assertEqual(list(self.dest.iterdir()), [original])
+                self.assertEqual(list(self.home.iterdir()), [] if upload else [source])
+
+    def test_sftp_completion_omits_unsafe_lines_without_corrupting_names(self):
+        for name in ("safe", "multi\nline", "bad\x1b[31m", "bad\u202e"):
+            self.put(self.home, "controls/" + name, 'payload')
+        result = subprocess.run(
+            [fixture.BCMR, '__complete-remote', '--remote-backend=sftp', 'fixture:controls/'],
+            env=self.env, cwd=self.local, capture_output=True, text=True, timeout=15)
+        self.assert_ok(result)
+        self.assertEqual(result.stdout, "fixture:controls/safe\n")
+        self.assertEqual((self.home / "controls/multi\nline").read_text(), 'payload')
+
     def test_forced_sftp_upload_download_without_exec(self):
         src = self.put(self.local, "space '中文\nname", 'sftp bytes')
         self.assert_ok(self.run_bcmr('copy', '--remote-backend=sftp', '-V', src, 'fixture:new/'))
@@ -167,6 +196,31 @@ sys.stderr.write('This service allows sftp connections only.\\n'); sys.exit(1)
         self.assertEqual((self.dest / src.name).read_text(), 'sftp bytes')
         events = [json.loads(line) for line in self.events.read_text().splitlines()]
         self.assertTrue(events)
+        self.assertTrue(all(event['subsystem'] for event in events), events)
+
+    def test_sftp_windows_fallback_and_checksum_use_only_the_subsystem(self):
+        payload = bytes(range(251)) * 8500
+        src = self.local / "windowed"
+        src.write_bytes(payload)
+        for count in (1, 2, 32, 128):
+            with self.subTest(count=count):
+                env = dict(self.env, BCMR_SFTP_REQUESTS=str(count))
+                remote = f"fixture:window-{count}"
+                destination = self.dest / f"output-{count}"
+                self.assert_ok(self.run_bcmr("copy", "--remote-backend=sftp", "-V", src, remote, env=env))
+                self.assert_ok(self.run_bcmr("copy", "--remote-backend=sftp", "-V", remote, destination, env=env))
+                self.assertEqual(destination.read_bytes(), payload)
+                result = subprocess.run([fixture.BCMR, "check", "--remote-backend=sftp", "--json",
+                                         "--checksum", remote, str(src)], env=env, cwd=self.local,
+                                        text=True, capture_output=True, timeout=30)
+                self.assert_ok(result)
+                self.assertEqual(json.loads(result.stdout)["summary"]["hashed_files"], 1)
+        for count in ("0", "129", "huge"):
+            result = self.run_bcmr("copy", "--remote-backend=sftp", src, "fixture:unpublished",
+                                   env=dict(self.env, BCMR_SFTP_REQUESTS=count))
+            self.assertNotEqual(result.returncode, 0, result)
+            self.assertFalse((self.home / "unpublished").exists())
+        events = [json.loads(line) for line in self.events.read_text().splitlines()]
         self.assertTrue(all(event['subsystem'] for event in events), events)
 
     def test_sftp_tilde_and_star(self):

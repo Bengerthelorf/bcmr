@@ -5,15 +5,16 @@ use std::collections::{HashMap, HashSet};
 
 const SUBCOMMANDS_THAT_TAKE_DEFAULTS: &[&str] = &["copy", "move", "check", "remove"];
 
-pub fn inject_defaults(argv: Vec<String>, config: &Config) -> Result<Vec<String>, String> {
-    let profile_name = profile_from_argv_or_env(&argv);
-    let argv = strip_profile_flag(argv);
-
+pub fn inject_defaults(
+    argv: Vec<String>,
+    config: &Config,
+    profile_name: Option<&str>,
+) -> Result<Vec<String>, String> {
     let Some(sub_idx) = find_subcommand(&argv) else {
         return Ok(argv);
     };
 
-    let profile_args: Vec<String> = if let Some(name) = profile_name.as_deref() {
+    let profile_args: Vec<String> = if let Some(name) = profile_name {
         match config.profile.get(name) {
             Some(p) => p.default_args.clone(),
             None => {
@@ -34,10 +35,11 @@ pub fn inject_defaults(argv: Vec<String>, config: &Config) -> Result<Vec<String>
     let schema = FlagSchema::new(&argv[sub_idx]);
     let host_args = first_matching_host_args(&schema.split(&argv[sub_idx + 1..]), config);
     let user_flags = option_names(&schema.split(&argv[1..]));
-    let host_options = schema.split(&host_args);
+    let host_options = schema.split_defaults(&host_args, "host")?;
     let mut profile_overrides = user_flags.clone();
     profile_overrides.extend(option_names(&host_options));
-    let profile_args = drop_overridden_flags(schema.split(&profile_args), &profile_overrides);
+    let profile_options = schema.split_defaults(&profile_args, "profile")?;
+    let profile_args = drop_overridden_flags(profile_options, &profile_overrides);
     let host_args = drop_overridden_flags(host_options, &user_flags);
 
     if profile_args.is_empty() && host_args.is_empty() {
@@ -65,6 +67,7 @@ struct FlagSchema {
 struct OptionTokens {
     name: Option<String>,
     tokens: Vec<String>,
+    missing_value: bool,
 }
 
 impl FlagSchema {
@@ -86,11 +89,44 @@ impl FlagSchema {
             if let Some(long) = argument.get_long() {
                 schema.long.insert(long.to_owned(), spec());
             }
+            for alias in argument.get_all_aliases().unwrap_or_default() {
+                schema.long.insert(alias.to_owned(), spec());
+            }
             if let Some(short) = argument.get_short() {
                 schema.short.insert(short, spec());
             }
         }
         schema
+    }
+
+    fn split_defaults(
+        &self,
+        arguments: &[String],
+        layer: &str,
+    ) -> Result<Vec<OptionTokens>, String> {
+        let mut options = self.split(arguments);
+        for option in &mut options {
+            let name = option.name.as_deref().ok_or_else(|| {
+                format!("{layer} default_args must contain only supported options and their values, not paths or '--'")
+            })?;
+            if matches!(name, "config" | "profile" | "_bg" | "test_mode") {
+                return Err(format!(
+                    "{layer} default_args cannot set {}",
+                    option.tokens[0].split('=').next().unwrap_or_default()
+                ));
+            }
+            if option.missing_value {
+                if matches!(name, "reflink" | "sparse") {
+                    option.tokens[0].push_str("=auto");
+                } else {
+                    return Err(format!(
+                        "{layer} default_args is missing a value for {}",
+                        option.tokens[0]
+                    ));
+                }
+            }
+        }
+        Ok(options)
     }
 
     // Split short groups so overriding -p in a default -rp keeps -r. Preserve
@@ -105,6 +141,7 @@ impl FlagSchema {
                 out.push(OptionTokens {
                     name: None,
                     tokens: arguments[index..].to_vec(),
+                    missing_value: false,
                 });
                 break;
             }
@@ -112,11 +149,13 @@ impl FlagSchema {
                 let name = long.split('=').next().unwrap_or(long);
                 let spec = self.long.get(name);
                 let mut tokens = vec![token.clone()];
-                if !long.contains('=') && spec.is_some_and(|spec| spec.takes_value) {
+                let needs_value = !long.contains('=') && spec.is_some_and(|spec| spec.takes_value);
+                if needs_value {
                     take_option_value(arguments, &mut index, &mut tokens);
                 }
                 out.push(OptionTokens {
-                    name: Some(spec.map_or_else(|| name.to_owned(), |spec| spec.name.clone())),
+                    name: spec.map(|spec| spec.name.clone()),
+                    missing_value: needs_value && tokens.len() == 1,
                     tokens,
                 });
             } else if let Some(shorts) = token.strip_prefix('-').filter(|value| !value.is_empty()) {
@@ -125,12 +164,13 @@ impl FlagSchema {
                         out.push(OptionTokens {
                             name: None,
                             tokens: vec![format!("-{}", &shorts[offset..])],
+                            missing_value: false,
                         });
                         break;
                     };
                     let mut tokens = vec![format!("-{short}")];
+                    let attached = &shorts[offset + short.len_utf8()..];
                     if spec.takes_value {
-                        let attached = &shorts[offset + short.len_utf8()..];
                         if attached.is_empty() {
                             take_option_value(arguments, &mut index, &mut tokens);
                         } else {
@@ -139,6 +179,7 @@ impl FlagSchema {
                     }
                     out.push(OptionTokens {
                         name: Some(spec.name.clone()),
+                        missing_value: spec.takes_value && attached.is_empty() && tokens.len() == 1,
                         tokens,
                     });
                     if spec.takes_value {
@@ -149,6 +190,7 @@ impl FlagSchema {
                 out.push(OptionTokens {
                     name: None,
                     tokens: vec![token.clone()],
+                    missing_value: false,
                 });
             }
             index += 1;
@@ -196,8 +238,10 @@ fn find_subcommand(argv: &[String]) -> Option<usize> {
         }
         if global_option_takes_value(token) {
             position += 2;
-        } else if SUBCOMMANDS_THAT_TAKE_DEFAULTS.contains(&token) {
-            return Some(position);
+        } else if !token.starts_with('-') {
+            return SUBCOMMANDS_THAT_TAKE_DEFAULTS
+                .contains(&token)
+                .then_some(position);
         } else {
             position += 1;
         }
@@ -217,45 +261,6 @@ fn global_option_takes_value(token: &str) -> bool {
             | "--remote-backend"
             | "--_bg"
     )
-}
-
-fn profile_from_argv_or_env(argv: &[String]) -> Option<String> {
-    let mut iter = argv.iter().peekable();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--profile" {
-            return iter.next().cloned();
-        }
-        if let Some(rest) = arg.strip_prefix("--profile=") {
-            return Some(rest.to_string());
-        }
-    }
-    std::env::var("BCMR_PROFILE").ok().filter(|s| !s.is_empty())
-}
-
-fn strip_profile_flag(argv: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    let mut i = 0;
-    while i < argv.len() {
-        let a = &argv[i];
-        if a == "--" {
-            out.extend(argv[i..].iter().cloned());
-            break;
-        }
-        if a == "--profile" {
-            i += 2;
-            continue;
-        }
-        if a.starts_with("--profile=") {
-            i += 1;
-            continue;
-        }
-        out.push(a.clone());
-        i += 1;
-    }
-    out
 }
 
 fn first_matching_host_args(options: &[OptionTokens], config: &Config) -> Vec<String> {
@@ -288,6 +293,12 @@ fn first_matching_host_args(options: &[OptionTokens], config: &Config) -> Vec<St
 mod tests {
     use super::*;
     use crate::config::{HostDefaults, ProfileDefaults};
+    use clap::Parser;
+
+    fn inject_defaults(argv: Vec<String>, config: &Config) -> Result<Vec<String>, String> {
+        let cli = crate::cli::Cli::try_parse_from(&argv).unwrap();
+        super::inject_defaults(argv, config, cli.profile.as_deref())
+    }
 
     fn cfg_with(hosts: &[(&str, &[&str])], profiles: &[(&str, &[&str])]) -> Config {
         let mut c = Config::default();
@@ -388,11 +399,23 @@ mod tests {
     }
 
     #[test]
-    fn profile_via_flag_strips_then_injects() {
+    fn profile_via_flag_preserves_argument_boundaries() {
         let cfg = cfg_with(&[], &[("work", &["-V", "-p"])]);
         let argv = s(&["bcmr", "--profile", "work", "copy", "src", "dst"]);
         let out = inject_defaults(argv, &cfg).unwrap();
-        assert_eq!(out, s(&["bcmr", "copy", "-V", "-p", "src", "dst"]));
+        assert_eq!(
+            out,
+            s(&[
+                "bcmr",
+                "--profile",
+                "work",
+                "copy",
+                "-V",
+                "-p",
+                "src",
+                "dst"
+            ])
+        );
     }
 
     #[test]
@@ -404,6 +427,8 @@ mod tests {
             out,
             s(&[
                 "bcmr",
+                "--profile",
+                "work",
                 "copy",
                 "-V",
                 "--compress",
@@ -431,19 +456,17 @@ mod tests {
     }
 
     #[test]
-    fn profile_stripped_on_non_defaulting_subcommand() {
+    fn profile_does_not_inject_into_non_defaulting_subcommand() {
         let cfg = cfg_with(&[], &[("work", &["-V"])]);
-        let argv = s(&["bcmr", "--profile", "work", "doctor"]);
-        let out = inject_defaults(argv, &cfg).unwrap();
-        assert_eq!(out, s(&["bcmr", "doctor"]));
+        let argv = s(&["bcmr", "--profile", "work", "ls", "copy"]);
+        assert_eq!(inject_defaults(argv.clone(), &cfg).unwrap(), argv);
     }
 
     #[test]
     fn profile_value_as_subcommand_no_panic() {
         let cfg = cfg_with(&[], &[("copy", &["-V"])]);
-        let argv = s(&["bcmr", "--profile", "copy", "x", "dst"]);
-        let out = inject_defaults(argv, &cfg).unwrap();
-        assert_eq!(out, s(&["bcmr", "x", "dst"]));
+        let argv = s(&["bcmr", "--profile", "copy", "stat", "host:dst"]);
+        assert_eq!(inject_defaults(argv.clone(), &cfg).unwrap(), argv);
     }
 
     #[test]
@@ -499,7 +522,16 @@ mod tests {
         let out = inject_defaults(argv, &cfg).unwrap();
         assert_eq!(
             out,
-            s(&["bcmr", "copy", "-p", "--compress=lz4", "src", "dst"])
+            s(&[
+                "bcmr",
+                "--profile",
+                "work",
+                "copy",
+                "-p",
+                "--compress=lz4",
+                "src",
+                "dst"
+            ])
         );
     }
 
@@ -518,7 +550,17 @@ mod tests {
         ]);
         assert_eq!(
             inject_defaults(argv, &cfg).unwrap(),
-            s(&["bcmr", "copy", "-r", "--preserve", "-j1", "src", "dst"]),
+            s(&[
+                "bcmr",
+                "--profile",
+                "work",
+                "copy",
+                "-r",
+                "--preserve",
+                "-j1",
+                "src",
+                "dst"
+            ]),
         );
     }
 
@@ -528,7 +570,16 @@ mod tests {
         let argv = s(&["bcmr", "--profile", "work", "copy", "src", "lab:dst"]);
         assert_eq!(
             inject_defaults(argv, &cfg).unwrap(),
-            s(&["bcmr", "copy", "-p", "-j2", "src", "lab:dst"]),
+            s(&[
+                "bcmr",
+                "--profile",
+                "work",
+                "copy",
+                "-p",
+                "-j2",
+                "src",
+                "lab:dst"
+            ]),
         );
     }
 
@@ -551,6 +602,8 @@ mod tests {
             inject_defaults(argv, &cfg).unwrap(),
             s(&[
                 "bcmr",
+                "--profile",
+                "work",
                 "copy",
                 "--ssh-identity",
                 "first-key",
@@ -579,6 +632,8 @@ mod tests {
             inject_defaults(argv, &cfg).unwrap(),
             s(&[
                 "bcmr",
+                "--profile",
+                "work",
                 "copy",
                 "--jobs",
                 "4",

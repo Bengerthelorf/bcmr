@@ -97,25 +97,41 @@ pub async fn run(root: Option<PathBuf>) -> Result<()> {
     let root = resolve_root(root)?;
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
-    session::run_session(&mut stdin, &mut stdout, &root, true, true, None).await
+    tokio::select! {
+        biased;
+        _ = crate::core::interrupt::cancelled() => Err(crate::core::interrupt::error().into()),
+        result = session::run_session(&mut stdin, &mut stdout, &root, true, true, None) => result,
+    }
+}
+
+// The standalone listener has no peer authentication. SSH stdio and
+// authenticated direct channels use separate entry points.
+const MAX_LOCAL_SESSIONS: usize = 16;
+
+fn listener_root(root: Option<PathBuf>) -> Result<filesystem::RootFs> {
+    let requested = root.ok_or_else(|| {
+        anyhow::anyhow!(
+        "bcmr serve --listen requires an explicit --root pointing to a dedicated local directory"
+    )
+    })?;
+    let root = std::fs::canonicalize(requested)?;
+    let includes_home = directories::UserDirs::new()
+        .and_then(|dirs| std::fs::canonicalize(dirs.home_dir()).ok())
+        .is_some_and(|home| home.starts_with(&root));
+    if root.parent().is_none() || includes_home || !root.is_dir() {
+        bail!("bcmr serve --listen requires a dedicated --root directory that excludes the home directory and filesystem root");
+    }
+    filesystem::RootFs::new(&root)
 }
 
 pub async fn run_listen(root: Option<PathBuf>, addr: std::net::SocketAddr) -> Result<()> {
     if !addr.ip().is_loopback() {
-        if std::env::var("BCMR_UNSAFE_LAN_LISTEN").is_ok_and(|v| v == "1") {
-            eprintln!(
-                "bcmr serve: WARNING — binding {addr} on a non-loopback address with no peer \
-                 authentication. Anyone who can reach this port can read and write files under \
-                 the --root jail."
-            );
-        } else {
-            bail!(
-                "bcmr serve --listen refuses non-loopback address {addr} without \
-                 BCMR_UNSAFE_LAN_LISTEN=1 (no peer auth on this transport yet)"
-            );
-        }
+        bail!("bcmr serve --listen only accepts loopback addresses because this transport has no peer authentication. Use SSH for remote access");
     }
-    let root = resolve_root(root)?;
+    let filesystem = listener_root(root)?;
+    eprintln!(
+        "bcmr serve --listen: local clients can read and write under --root without authentication"
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     use tokio::io::AsyncWriteExt as _;
@@ -126,23 +142,32 @@ pub async fn run_listen(root: Option<PathBuf>, addr: std::net::SocketAddr) -> Re
     stdout.flush().await?;
 
     let mut sessions = tokio::task::JoinSet::new();
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = crate::core::interrupt::cancelled();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            accept = listener.accept() => {
+            completed = sessions.join_next(), if !sessions.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    eprintln!("bcmr serve: session task stopped: {error}");
+                }
+            }
+            accept = listener.accept(), if sessions.len() < MAX_LOCAL_SESSIONS => {
                 let (stream, peer) = accept?;
-                let root = root.clone();
+                let filesystem = filesystem.clone();
                 sessions.spawn(async move {
                     let (mut reader, mut writer) = stream.into_split();
                     if let Err(e) =
-                        session::run_session(&mut reader, &mut writer, &root, false, false, None).await
+                        session::run_session_bound(&mut reader, &mut writer, filesystem, false, false, None).await
                     {
-                        eprintln!("bcmr serve: session from {peer} failed: {e}");
+                        eprintln!("bcmr serve: session from {peer} failed: {}", crate::ui::utils::terminal_text(&e.to_string()));
                     }
                 });
             }
             _ = &mut shutdown => {
+                if crate::core::interrupt::exit_code() == 143 {
+                    sessions.shutdown().await;
+                    return Err(crate::core::interrupt::error().into());
+                }
                 let n = sessions.len();
                 eprintln!("bcmr serve: shutdown requested, draining {n} session(s) (10s budget)");
                 let drained = tokio::time::timeout(

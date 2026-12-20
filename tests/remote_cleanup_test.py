@@ -114,6 +114,25 @@ if len(command) > 5 and command[3] == 'bcmr-cleanup-leaf' and command[5] == 'b':
         for name in ("a", "b"):
             self.assertEqual((self.dest / "hardlink-tree" / name).read_text(), "original bytes")
 
+    def test_remote_fanout_never_delivers_newly_arrived_files(self):
+        tree = self.home / "tree"
+        source = self.put(tree, "selected", "captured bytes")
+        late = tree / "late-arrival"
+        self.inject_transport_before_exec('''
+if "bcmr-cleanup-capture" in " ".join(words):
+    with open(%r, "w") as stream:
+        stream.write("not selected")
+''' % str(late))
+        first, second = self.dest / "one", self.dest / "two"
+        result = self.run_bcmr("move", "-r", f"legacy:{tree}", "--to", str(first) + "/",
+                               "--to", str(second) + "/")
+        self.assert_ok(result)
+        self.assertEqual(late.read_text(), "not selected")
+        self.assertFalse(source.exists())
+        for target in (first, second):
+            self.assertEqual((target / "tree/selected").read_text(), "captured bytes")
+            self.assertFalse((target / "tree/late-arrival").exists())
+
     def test_remote_directory_cleanup_preserves_a_late_file(self):
         tree = self.home / "tree"
         source = self.put(tree, "selected", "captured bytes")

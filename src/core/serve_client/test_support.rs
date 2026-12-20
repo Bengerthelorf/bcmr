@@ -61,16 +61,25 @@ impl ServeClient {
 
         let bin_name = if cfg!(windows) { "bcmr.exe" } else { "bcmr" };
 
+        // Newer Cargo builds tests in <profile>/build/bcmr/<hash>/out.
+        let build_dir = bin_dir
+            .ancestors()
+            .nth(3)
+            .filter(|parent| bin_dir.ends_with("out") && parent.ends_with("build"));
         let candidates = [
             bin_dir.join(bin_name),
             bin_dir
                 .parent()
                 .map(|p| p.join(bin_name))
                 .unwrap_or_default(),
+            build_dir
+                .and_then(|dir| dir.parent())
+                .map(|dir| dir.join(bin_name))
+                .unwrap_or_default(),
         ];
         candidates
             .iter()
-            .find(|p| p.exists())
+            .find(|p| p.is_file())
             .cloned()
             .ok_or_else(|| {
                 BcmrError::InvalidInput(format!(

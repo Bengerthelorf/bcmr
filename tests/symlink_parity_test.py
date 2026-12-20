@@ -23,6 +23,24 @@ class SymlinkParityTests(unittest.TestCase):
     route = destinations.DestinationSemanticsTests.route
     MODES = destinations.DestinationSemanticsTests.MODES
 
+    def test_merged_subdirectory_cannot_redirect_writes_outside_the_tree(self):
+        for mode in self.MODES:
+            src, out, source, target = self.route(mode)
+            payload = self.put(src, "tree/inner/payload", "new")
+            outside = self.put(out.parent, "outside/payload", "keep")
+            (out / "tree").mkdir()
+            link = out / "tree/inner"
+            link.symlink_to(outside.parent, target_is_directory=True)
+            for op, flags in [("copy", ["-rn"]), ("copy", ["-r"]),
+                              ("copy", ["-rfy"]), ("copy", ["-rfy", "--no-deref"]),
+                              ("move", ["-rfy"])]:
+                with self.subTest(mode=mode, op=op, flags=flags):
+                    result = self.run_bcmr(op, *flags, source(src / "tree"), target(out))
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertTrue(link.is_symlink())
+                    self.assertEqual(payload.read_text(), "new")
+                    self.assertEqual(outside.read_text(), "keep")
+
     def test_copy_follows_file_links_using_target_size(self):
         for mode in self.MODES:
             with self.subTest(mode=mode):

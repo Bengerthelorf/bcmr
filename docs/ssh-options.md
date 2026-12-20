@@ -36,6 +36,22 @@ SSH configuration; use `IdentityAgent none` there if the agent must be disabled.
 bcmr --config ./bcmr.toml --ssh-config ./ssh.conf copy -P 4 report.pdf storage:backup/
 ```
 
+## Connection lifetime and prompts
+
+Legacy SSH requests can share a private control socket during a single
+invocation. Once the command exits, a later command establishes a fresh
+connection. This lets OpenSSH apply changes to `known_hosts`, aliases and
+identity files. The previous master may stay idle for up to 15 seconds.
+Set `BCMR_SSH_NO_MULTIPLEX=1` to turn off reuse. The serve pool, SFTP
+subsystem, `doctor` and `deploy` request independent sessions.
+
+JSON, background jobs and completion set `BatchMode=yes` even when stdin is
+a terminal. Provision the trusted host keys and authentication method first.
+If you see `host_key_verification_failed`, verify the host out of band before
+changing any trust records. An unrecognized SSH transport failure stops
+automatic discovery. For a known subsystem-only host with an unusual exec
+denial message, use `--remote-backend=sftp`.
+
 ## URI endpoints and port precedence
 
 The URI form is `scp://[user@]host[:port]/absolute/path`. Its path is absolute;

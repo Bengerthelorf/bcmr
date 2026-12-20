@@ -6,6 +6,8 @@ order: 3
 
 BCMR reads configuration from `~/.config/bcmr/config.toml` (or `config.yaml`). All settings are optional — defaults are used when a key is absent.
 
+BCMR validates `copy.reflink`, `copy.sparse` and `scp.compression` after merging the configuration files. Unknown values stop the operation. `never` remains an alias for `disable` on file layouts and `off` for SSH compression. Use `bcmr doctor` to find the incorrect setting. A forced layout requires local paths for every transfer. Override a valid default with `--reflink=auto` or `--sparse=auto` when copying remotely.
+
 ## Full Example
 
 ```toml
@@ -15,15 +17,12 @@ update_check = "off"     # "off" (default, no network), "quiet", or "notify"
 style = "auto"           # "auto" (default), "tui", "inline", "plain", or "off"
 
 [progress.theme]
-bar_gradient = ["#CABBE9", "#7E6EAC"]   # Hex color stops for the progress bar
-bar_complete_char = "█"
-bar_incomplete_char = "░"
+bar_gradient = ["#A78AF5", "#CDBDFF"]   # Hex color stops for the progress bar
+bar_complete_char = "━"
+bar_incomplete_char = "─"
 text_color = "reset"                     # "reset", named color, or "#RRGGBB"
-border_color = "#9E8BCA"
-title_color = "#9E8BCA"
-
-[progress.layout]
-box_style = "rounded"    # "rounded" (default), "double", "heavy", "single"
+border_color = "#596078"
+title_color = "#BBA6FF"
 
 [copy]
 reflink = "auto"         # "auto" (default), "force", or "disable"
@@ -46,8 +45,8 @@ fallback_warning = true  # warn on stderr when serve fast path fails
 | Value | Description |
 |-------|-------------|
 | `"auto"` | Inline below the command on a capable terminal; plain in pipes (default) |
-| `"tui"` | TUI box with gradient bar, ETA, speed, and per-file status |
-| `"inline"` | Uncolored, live 3-line display |
+| `"tui"` | Compatibility spelling for `inline`; no separate screen or keyboard mode |
+| `"inline"` | Live, responsive progress below the command; collapses to one result |
 | `"plain"` | Log-safe final summary without cursor control |
 | `"off"` | No progress output |
 
@@ -55,19 +54,17 @@ The command-line override is `--progress=MODE`; `-q` / `--quiet` remains a short
 
 ### `progress.theme`
 
-- **`bar_gradient`** — Array of hex colors. The progress bar interpolates between them. Default: `["#CABBE9", "#7E6EAC"]` (Morandi purple).
+- **`bar_gradient`** — Array of hex colors. The progress bar interpolates between them. Default: `["#A78AF5", "#CDBDFF"]`.
 - **`bar_complete_char`** / **`bar_incomplete_char`** — Characters for filled and empty portions.
 - **`text_color`** — Named color (`"red"`, `"green"`, etc.), hex (`"#RRGGBB"`), or `"reset"` for terminal default.
 - **`border_color`** / **`title_color`** — Same format as `text_color`.
 
+When `COLORFGBG` reports a light background (7, 15, 231 or 255), the built-in
+palette uses darker accents. Explicit theme settings take precedence.
+
 ### `progress.layout.box_style`
 
-| Value | Preview |
-|-------|---------|
-| `"rounded"` | `╭──╮ ╰──╯` |
-| `"single"` | `┌──┐ └──┘` |
-| `"double"` | `╔══╗ ╚══╝` |
-| `"heavy"` | `┏━━┓ ┗━━┛` |
+Accepted for compatibility. Inline progress has no box. `border_color` now colors the track and branches; `title_color` colors the activity indicator and percentage. A nonempty `NO_COLOR` disables color, not motion. Set `plain` for a static log.
 
 ## Copy Settings
 
@@ -95,7 +92,7 @@ Controls sparse file detection. Can be overridden per-command with `--sparse`.
 
 > **Note:** The config file also accepts `"never"` as an alias for `"disable"`.
 
-## SCP Settings
+## Remote transfer settings
 
 ### `scp.parallel_transfers`
 
@@ -105,7 +102,7 @@ Number of concurrent SSH file transfers for remote copy. Can be overridden per-c
 |-------|-------------|
 | `4` | Default — 4 parallel SSH streams |
 | `1` | Sequential transfer (no parallelism) |
-| `N` | Any positive integer |
+| `N` | 1–128. The same range applies to local `-j`. |
 
 ### `scp.compression`
 
@@ -216,16 +213,18 @@ An unknown `--profile <name>` (no matching `[profile.<name>]` table) is an error
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `BCMR_SFTP_REQUESTS` | `32` | SFTP request window, 1–128. Use 1 for serial I/O. |
+| `BCMR_SSH_NO_MULTIPLEX` | unset | Set to 1 to disable legacy SSH control socket reuse. Reuse is also disabled when no safe private path is available. |
+| `BCMR_JOBS_DIR` | platform data directory | Private job log directory. New Unix directories use 0700 and files use 0600. |
 | `BCMR_CAS_DIR` | `$XDG_DATA_HOME/bcmr/cas` | Override the content-addressed store location used by the [remote dedup](/guide/remote-copy#wire-compression-dedup) path. Also honoured by the integration tests — they point it at a tempdir for isolation. |
-| `BCMR_CAS_CAP_MB` | `1024` (1 GiB) | Soft byte cap on the CAS, enforced by LRU eviction before each dedup-enabled PUT. Set to `0` to disable the cap and let the store grow unbounded. Values are whole megabytes. |
+| `BCMR_CAS_CAP_MB` | `1024` (1 GiB) | Soft byte cap on the CAS, enforced by LRU eviction before each dedup-enabled PUT. Set to `0` to disable the cap and let the store grow unbounded. Values are whole MiB. |
 
 **CAS paths by platform** (when `BCMR_CAS_DIR` is unset):
 - Linux: `~/.local/share/bcmr/cas/`
 - macOS: `~/Library/Application Support/bcmr/cas/`
-- Windows: `%APPDATA%\bcmr\cas\`
+- Windows: `%LOCALAPPDATA%\bcmr\cas\`
 
-Block files live under a two-level hex prefix
-(`<aa>/<bb>/<rest>.blk`) so no single directory accumulates more
-than ~65k entries on typical workloads. Clearing the store is
-safe: `rm -rf` the cas directory and the next dedup-enabled PUT
-rebuilds it from the wire.
+The local cache uses `<aa>/<bb>/<60 hex digits>.blk`. Serve caches are
+isolated by root identity with a separate capacity budget. Use a dedicated
+cache directory and stop active transfers before maintenance. Cache misses
+are filled by a later dedup-enabled upload.

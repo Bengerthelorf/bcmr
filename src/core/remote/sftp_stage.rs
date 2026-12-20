@@ -14,7 +14,7 @@ use super::sftp_ops;
 use super::RemotePath;
 use crate::core::error::BcmrError;
 use crate::core::file_metadata::PortableFileMetadata;
-use crate::core::sftp::{flags, Attrs, Handle, SftpClient, MAX_IO_LEN};
+use crate::core::sftp::{flags, Attrs, Handle, SftpClient, MAX_WINDOW_LEN};
 use parking_lot::Mutex;
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -268,31 +268,6 @@ impl SftpStage {
         result.map_err(|error| retained_at(&self.directory, error))
     }
 
-    /// Verify the owned staging namespace and payload before reading content.
-    /// Callers must not hash the public payload pathname directly: a replaced
-    /// symlink would otherwise read an unrelated file before commit refuses it.
-    pub(crate) async fn payload_hash(&self) -> Result<String, BcmrError> {
-        let session = session(&self.target.ssh_target())
-            .await
-            .map_err(|error| retained_at(&self.directory, error))?;
-        let mut client = session.lock().await;
-        let result = async {
-            if self.state.lock().finished {
-                return Err(invalid("SFTP stage was already completed"));
-            }
-            self.validate_namespace(&mut client).await?;
-            self.validate_payload(&mut client).await?;
-            self.state
-                .lock()
-                .sealed
-                .as_ref()
-                .map(|stamp| stamp.hash.to_hex().to_string())
-                .ok_or_else(|| invalid("SFTP staging has no sealed regular-file payload"))
-        }
-        .await;
-        result.map_err(|error| retained_at(&self.directory, error))
-    }
-
     /// Seal and publish while the staging file remains readable. Final metadata
     /// is applied only after guarded cleanup, through a retained, fingerprinted
     /// handle. The published entry is briefly visible with staging mode 0600;
@@ -300,6 +275,8 @@ impl SftpStage {
     pub(crate) async fn commit(
         &self,
         metadata: Option<PortableFileMetadata>,
+        expected_hash: Option<&str>,
+        cancelled: impl Fn() -> bool,
     ) -> Result<(), BcmrError> {
         let final_attrs = metadata
             .map(sftp_ops::wire_attrs)
@@ -315,7 +292,11 @@ impl SftpStage {
                 return Err(invalid("SFTP stage was already completed"));
             }
             self.validate_namespace(&mut client).await?;
-            self.validate_payload(&mut client).await?;
+            // Read each owned name once before publication. Compare the actual
+            // anchored handle to both the working name and the incoming stream,
+            // keeping that exact handle for FSETSTAT after guarded cleanup.
+            self.validate_payload(&mut client, Some(&mut retained))
+                .await?;
             let payload = self
                 .state
                 .lock()
@@ -324,21 +305,27 @@ impl SftpStage {
                 .ok_or_else(|| invalid("SFTP payload ownership was never captured"))?;
             match payload {
                 PayloadGuard::File { anchor, .. } => {
-                    let (stamp, handle) = fingerprint_open(&mut client, &anchor).await?;
-                    retained = Some(handle);
-                    if self.state.lock().sealed.as_ref() != Some(&stamp) {
-                        return Err(invalid(
-                            "SFTP retained payload handle did not match its seal",
+                    let matches_stream =
+                        self.state.lock().sealed.as_ref().is_some_and(|stamp| {
+                            Some(stamp.hash.to_hex().as_str()) == expected_hash
+                        });
+                    if retained.is_none() || !matches_stream {
+                        return Err(BcmrError::VerificationError(
+                            self.canonical_target.clone().into(),
                         ));
                     }
-                    self.validate_namespace(&mut client).await?;
                     self.validate_entries(&mut client).await?;
+                    if cancelled() {
+                        crate::core::interrupt::request();
+                    }
+                    crate::core::interrupt::check()?;
                     client.hardlink(&anchor, &self.canonical_target).await?
                 }
                 PayloadGuard::Link { target, .. } => {
-                    if final_attrs.is_some() {
-                        return Err(invalid("SFTP staged link metadata is not supported"));
+                    if final_attrs.is_some() || expected_hash.is_some() {
+                        return Err(invalid("SFTP staged link cannot be published as a file"));
                     }
+                    crate::core::interrupt::check()?;
                     client.symlink(&target, &self.canonical_target).await?
                 }
             }
@@ -392,26 +379,42 @@ impl SftpStage {
     }
 
     async fn validate_namespace(&self, client: &mut SftpClient) -> Result<(), BcmrError> {
-        if client.realpath(&self.original_parent).await? != self.canonical_parent.as_bytes()
-            || client.realpath(&self.canonical_parent).await? != self.canonical_parent.as_bytes()
+        let [original, canonical, staging] = client
+            .realpaths([
+                &self.original_parent,
+                &self.canonical_parent,
+                &self.directory,
+            ])
+            .await?;
+        if original != self.canonical_parent.as_bytes()
+            || canonical != self.canonical_parent.as_bytes()
         {
             return Err(invalid("SFTP destination parent changed during transfer"));
         }
-        let parent = client.stat(&self.canonical_parent, false).await?;
+        let has_marker = !self.state.lock().marker_removed;
+        let (parent, directory, marker) = if has_marker {
+            let [parent, directory, marker] = client
+                .lstats([&self.canonical_parent, &self.directory, &self.marker])
+                .await?;
+            (parent, directory, Some(marker))
+        } else {
+            let [parent, directory] = client
+                .lstats([&self.canonical_parent, &self.directory])
+                .await?;
+            (parent, directory, None)
+        };
         if !parent.is_dir() || !self.parent_guard.matches(&parent) {
             return Err(invalid(
                 "SFTP destination parent owner, mode or kind changed",
             ));
         }
-        let directory = client.stat(&self.directory, false).await?;
         if !directory.is_dir()
             || !self.directory_guard.matches(&directory)
-            || client.realpath(&self.directory).await? != self.directory.as_bytes()
+            || staging != self.directory.as_bytes()
         {
             return Err(invalid("SFTP private staging namespace changed"));
         }
-        if !self.state.lock().marker_removed {
-            let marker = client.stat(&self.marker, false).await?;
+        if let Some(marker) = marker {
             if !marker.is_file()
                 || StableAttrs::capture(&marker)? != self.marker_guard
                 || read_small(client, &self.marker, self.marker_contents.len()).await?
@@ -453,13 +456,16 @@ impl SftpStage {
         Ok(())
     }
 
-    async fn validate_payload(&self, client: &mut SftpClient) -> Result<(), BcmrError> {
+    async fn validate_payload(
+        &self,
+        client: &mut SftpClient,
+        retain_anchor: Option<&mut Option<Handle>>,
+    ) -> Result<(), BcmrError> {
         self.validate_entries(client).await?;
         let state = self.state.lock().clone();
         match state.payload {
             Some(PayloadGuard::File { owner, anchor }) if !state.payload_removed => {
-                let anchored = client.stat(&anchor, false).await?;
-                let working = client.stat(&self.payload.path, false).await?;
+                let [anchored, working] = client.lstats([&anchor, &self.payload.path]).await?;
                 if !anchored.is_file()
                     || !working.is_file()
                     || !owner.same_owner(&anchored)
@@ -469,9 +475,15 @@ impl SftpStage {
                         "SFTP working payload no longer matches its owned anchor",
                     ));
                 }
-                let stamp = fingerprint(client, &anchor).await?;
-                if fingerprint(client, &self.payload.path).await? != stamp
-                    || state.sealed.as_ref().is_some_and(|sealed| sealed != &stamp)
+                let working = fingerprint(client, &self.payload.path).await?;
+                let stamp = if let Some(keep) = retain_anchor {
+                    let (stamp, handle) = fingerprint_open(client, &anchor).await?;
+                    *keep = Some(handle);
+                    stamp
+                } else {
+                    fingerprint(client, &anchor).await?
+                };
+                if working != stamp || state.sealed.as_ref().is_some_and(|sealed| sealed != &stamp)
                 {
                     return Err(invalid(
                         "SFTP working payload content changed or was replaced",
@@ -500,7 +512,7 @@ impl SftpStage {
             return Ok(());
         }
         self.validate_namespace(client).await?;
-        self.validate_payload(client).await?;
+        self.validate_payload(client, None).await?;
         let state = self.state.lock().clone();
         if state.payload.is_some() && !state.payload_removed {
             client.remove(&self.payload.path).await?;
@@ -586,10 +598,10 @@ async fn fingerprint_open(
         let mut offset = 0u64;
         while offset < attrs.size {
             let bytes = client
-                .read(
+                .read_window(
                     &handle,
                     offset,
-                    (attrs.size - offset).min(MAX_IO_LEN as u64) as usize,
+                    (attrs.size - offset).min(MAX_WINDOW_LEN as u64) as usize,
                 )
                 .await?;
             if bytes.is_empty() {

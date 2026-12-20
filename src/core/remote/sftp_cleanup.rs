@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use super::backend::{invalid, session};
 use super::{sftp_ops, sftp_stage, RemotePath};
 use crate::core::error::BcmrError;
-use crate::core::sftp::{flags, Attrs, SftpClient, MAX_IO_LEN};
+use crate::core::sftp::{flags, Attrs, SftpClient, MAX_WINDOW_LEN};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -148,6 +148,7 @@ impl Snapshot {
 
 pub struct SftpCleanupPlan {
     entries: Vec<Snapshot>,
+    pub trees: super::tree::CapturedTrees,
 }
 
 impl SftpCleanupPlan {
@@ -158,6 +159,7 @@ impl SftpCleanupPlan {
         crate::core::interrupt::check()?;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
+        let mut trees = super::tree::CapturedTrees::default();
         for source in sources {
             crate::core::interrupt::check()?;
             if crate::core::traversal::is_remote_entry_excluded(&source.path, "", excludes) {
@@ -171,7 +173,7 @@ impl SftpCleanupPlan {
             let inventory = sftp_ops::inventory(&source, true, excludes).await?;
             let session = session(&source.ssh_target()).await?;
             let mut client = session.lock().await;
-            for entry in inventory {
+            for entry in &inventory {
                 let remote = if entry.path.is_empty() {
                     source.clone()
                 } else {
@@ -193,8 +195,9 @@ impl SftpCleanupPlan {
                     entries.push(snapshot);
                 }
             }
+            trees.insert(&source, inventory);
         }
-        Ok(Self { entries })
+        Ok(Self { entries, trees })
     }
 
     pub async fn validate(&self) -> Result<(), BcmrError> {
@@ -295,8 +298,8 @@ async fn hash_exact(
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0;
         while offset < size {
-            let length = (size - offset).min(MAX_IO_LEN as u64) as usize;
-            let bytes = client.read(&handle, offset, length).await?;
+            let length = (size - offset).min(MAX_WINDOW_LEN as u64) as usize;
+            let bytes = client.read_window(&handle, offset, length).await?;
             if bytes.is_empty() {
                 return Err(invalid(
                     "SFTP source shortened while computing its cleanup fingerprint",

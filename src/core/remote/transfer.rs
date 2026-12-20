@@ -3,10 +3,11 @@ use super::attrs::{
 };
 use super::ops::{remote_file_hash, remote_file_size};
 use super::resume::check_resume_state;
-use super::ssh_cmd::{shell_escape, ssh_command, ssh_error_message};
+use super::ssh_cmd::{command_error_message, shell_escape, ssh_command};
 use super::{RemotePath, TransferCallbacks, TransferOptions};
 use crate::core::atomic_file::AtomicFile;
 use crate::core::error::BcmrError;
+use crate::core::transport::ssh::diagnose_failure;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -36,22 +37,27 @@ pub async fn download_file(
         }
     }
 
-    let existing_size = if local_dst.exists() {
-        Some(local_dst.metadata()?.len())
+    let allow_overwrite = opts.force || opts.resume || opts.strict || opts.append;
+    let staging = if allow_overwrite {
+        AtomicFile::new(local_dst)?
+    } else {
+        AtomicFile::new_no_replace(local_dst)?
+    };
+    let existing = if opts.resume || opts.append || opts.strict {
+        staging.resume_reader()?
     } else {
         None
     };
-    let allow_overwrite = opts.force || opts.resume || opts.strict || opts.append;
-    if existing_size.is_some() && !allow_overwrite {
-        return Err(BcmrError::TargetExists(local_dst.to_path_buf()));
-    }
+    let existing_size = existing
+        .as_ref()
+        .map(|file| file.metadata().map(|m| m.len()))
+        .transpose()?;
     let metadata = if opts.preserve {
         Some(get_remote_attrs(remote).await?)
     } else {
         None
     };
 
-    let local_path_for_hash = local_dst.to_path_buf();
     let remote_for_hash = remote.clone();
     let remote_for_partial = remote.clone();
 
@@ -61,7 +67,13 @@ pub async fn download_file(
         file_size,
         async move || {
             tokio::task::spawn_blocking(move || {
-                crate::core::checksum::calculate_hash(&local_path_for_hash)
+                let reader = existing.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "resume destination disappeared",
+                    )
+                })?;
+                crate::core::checksum::calculate_hash_file(reader)
             })
             .await
             .map_err(|e| BcmrError::InvalidInput(e.to_string()))?
@@ -73,6 +85,7 @@ pub async fn download_file(
     .await?;
 
     if decision.skip_entirely {
+        staging.confirm_existing(opts.sync)?;
         (cb.on_skip)(file_size);
         return Ok(());
     }
@@ -108,38 +121,21 @@ pub async fn download_file(
         )
     };
 
-    let staging = if decision.use_append_mode {
-        None
-    } else if allow_overwrite {
-        Some(AtomicFile::new(local_dst)?)
-    } else {
-        Some(AtomicFile::new_no_replace(local_dst)?)
-    };
-    let transfer_path = staging
-        .as_ref()
-        .map(|stage| stage.staging_path())
-        .unwrap_or_else(|| local_dst.to_path_buf());
-    let mut dst_file = if let Some(stage) = &staging {
-        tokio::fs::File::from_std(stage.try_clone_file()?)
-    } else {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(local_dst)
-            .await?
-    };
+    staging.seed_prefix(decision.skip_bytes).await?;
+    let mut dst_file = tokio::fs::File::from_std(staging.try_clone_file()?);
 
     let mut child = ssh_command(&remote.ssh_target())
         .arg(ssh_cmd)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
 
     let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| BcmrError::InvalidInput("Failed to capture SSH stdout".to_string()))?;
-    let mut stderr_pipe = child.stderr.take();
-
+    let stderr_task = tokio::spawn(super::ssh_cmd::drain_diagnostics(child.stderr.take()));
     let io_result = copy_download_stream(
         &mut stdout,
         &mut dst_file,
@@ -149,59 +145,39 @@ pub async fn download_file(
     )
     .await;
 
-    if let Err(e) = io_result {
+    if let Err(error) = io_result {
         let _ = child.kill().await;
-        return Err(e);
+        return Err(diagnose_failure(error, stderr_task, false).await);
     }
 
     let status = child.wait().await?;
+    let stderr_buf = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf).await;
-            stderr_buf = String::from_utf8_lossy(&buf).to_string();
-        }
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            status,
             &stderr_buf,
             &format!("Download failed for '{}'", remote),
         )));
     }
 
     dst_file.flush().await?;
-    if opts.sync {
-        crate::core::io::durable_sync_async(&dst_file).await?;
-    }
+    drop(dst_file);
     if opts.verify {
-        let local_path = transfer_path.clone();
-        let local_hash =
-            tokio::task::spawn_blocking(move || crate::core::checksum::calculate_hash(&local_path))
-                .await
-                .map_err(|e| BcmrError::InvalidInput(e.to_string()))??;
-        let remote_hash = remote_file_hash(remote, None).await?;
-        if local_hash != remote_hash {
-            return Err(BcmrError::InvalidInput(format!(
-                "Verification failed: {} -> '{}'",
-                remote,
-                local_dst.display()
-            )));
+        let file = staging.try_clone_file()?;
+        let (local_hash, remote_hash) = tokio::join!(
+            tokio::task::spawn_blocking(move || crate::core::checksum::calculate_hash_file(file)),
+            remote_file_hash(remote, None)
+        );
+        if local_hash?? != remote_hash? {
+            return Err(BcmrError::VerificationError(local_dst.to_path_buf()));
         }
     }
 
     crate::core::interrupt::check()?;
-    if let Some(stage) = staging {
-        drop(dst_file);
-        if let Some(metadata) = metadata {
-            stage.commit_with_metadata(opts.sync, metadata)?;
-        } else {
-            stage.commit(opts.sync)?;
-        }
-    } else if let Some(metadata) = metadata {
-        let file = dst_file.into_std().await;
-        metadata.apply_to(&file)?;
-        if opts.sync {
-            crate::core::io::durable_sync(&file)?;
-        }
+    if let Some(metadata) = metadata {
+        staging.commit_with_metadata(opts.sync, metadata)?;
+    } else {
+        staging.commit(opts.sync)?;
     }
 
     Ok(())
@@ -244,8 +220,8 @@ where
         on_progress(n as u64);
     }
     if transferred != file_size {
-        return Err(BcmrError::InvalidInput(format!(
-            "download ended at {transferred} bytes, expected {file_size}"
+        return Err(BcmrError::unexpected_eof(format!(
+            "SSH download ended at {transferred} bytes, expected {file_size}"
         )));
     }
     Ok(())
@@ -276,23 +252,14 @@ pub async fn upload_file(
         .to_string();
     (cb.on_new_file)(&file_name, file_size);
 
-    if let Some(parent) = remote.path.rsplit_once('/') {
-        if !parent.0.is_empty() {
-            let mkdir_out = ssh_command(&remote.ssh_target())
-                .arg(format!("mkdir -p '{}'", shell_escape(parent.0)))
-                .output()
-                .await?;
-            if !mkdir_out.status.success() {
-                let stderr = String::from_utf8_lossy(&mkdir_out.stderr);
-                return Err(BcmrError::InvalidInput(ssh_error_message(
-                    &stderr,
-                    &format!("Failed to create remote directory '{}'", parent.0),
-                )));
-            }
-        }
-    }
-
-    let existing_size = remote_file_size(remote).await.ok().flatten();
+    // A fresh upload checks the exact final name in StagedUpload::create.
+    // That transaction also creates a missing parent. Avoid two extra SSH
+    // round trips per file when no prefix can be reused.
+    let existing_size = if opts.resume || opts.append || opts.strict {
+        remote_file_size(remote).await?
+    } else {
+        None
+    };
     let remote_for_hash = remote.clone();
     let local_path_for_hash = local_src.to_path_buf();
     let local_path_for_partial = local_src.to_path_buf();
@@ -330,22 +297,16 @@ pub async fn upload_file(
         (cb.on_skip)(decision.skip_bytes);
     }
 
-    // Prefix-validated appends intentionally remain in place. Every fresh or
-    // restarted upload instead requires an explicit, later publication step.
     let allow_overwrite =
         opts.force || (existing_size.is_some() && (opts.resume || opts.strict || opts.append));
-    let mut staging = if decision.use_append_mode {
-        None
-    } else {
-        Some(super::staged_upload::StagedUpload::create(remote, allow_overwrite).await?)
-    };
-    let transfer_remote = staging
-        .as_ref()
-        .map(|stage| stage.remote())
-        .unwrap_or(remote)
-        .clone();
+    let mut staging = super::staged_upload::StagedUpload::create(remote, allow_overwrite).await?;
+    let transfer_remote = staging.remote().clone();
     let result: Result<(), BcmrError> = async {
-        let mut src_file = tokio::fs::File::open(local_src).await?;
+        if decision.use_append_mode {
+            staging.seed_prefix(decision.skip_bytes).await?;
+        }
+        let (mut src_file, snapshot) =
+            crate::core::io::open_upload_source(local_src, file_size).await?;
         if decision.skip_bytes > 0 {
             use tokio::io::AsyncSeekExt;
             src_file
@@ -361,51 +322,44 @@ pub async fn upload_file(
             ))
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()?;
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| BcmrError::InvalidInput("Failed to capture SSH stdin".into()))?;
-        let stderr_task = child.stderr.take().map(|mut pipe| {
-            tokio::spawn(async move {
-                let mut bytes = Vec::new();
-                let _ = pipe.read_to_end(&mut bytes).await;
-                bytes
-            })
-        });
-        let io_result = copy_upload_stream(
+        let stderr_task = tokio::spawn(super::ssh_cmd::drain_diagnostics(child.stderr.take()));
+        let upload = copy_upload_stream(
             &mut src_file,
             &mut stdin,
             decision.skip_bytes,
             file_size,
             cb.on_progress,
-        )
-        .await;
+        );
+        let io_result = tokio::select! {
+            biased;
+            _ = crate::core::interrupt::cancelled() => Err(crate::core::interrupt::error()),
+            result = upload => result,
+        };
         drop(stdin);
         if let Err(error) = io_result {
             let _ = child.kill().await;
-            if let Some(task) = stderr_task {
-                let _ = task.await;
-            }
-            return Err(error);
+            return Err(diagnose_failure(error, stderr_task, false).await);
         }
         let status = child.wait().await?;
-        let stderr = if let Some(task) = stderr_task {
-            task.await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let stderr = stderr_task.await.unwrap_or_default();
         if !status.success() {
-            return Err(BcmrError::InvalidInput(ssh_error_message(
-                &String::from_utf8_lossy(&stderr),
+            return Err(BcmrError::InvalidInput(command_error_message(
+                status,
+                &stderr,
                 &format!("Upload failed for '{}' -> {}", local_src.display(), remote),
             )));
         }
         crate::core::interrupt::check()?;
-        if let Some(stage) = staging.as_mut() {
-            stage.prepare().await?;
-        }
-        if opts.verify && !verify_remote_file(local_src, &transfer_remote).await? {
+        staging.prepare().await?;
+        if (opts.verify || decision.use_append_mode)
+            && !verify_remote_file(local_src, &transfer_remote).await?
+        {
             return Err(BcmrError::InvalidInput(format!(
                 "Verification failed: '{}' -> {}",
                 local_src.display(),
@@ -416,15 +370,11 @@ pub async fn upload_file(
             super::attrs::set_remote_attrs(&transfer_remote, metadata).await?;
         }
         crate::core::interrupt::check()?;
-        if let Some(stage) = staging.as_mut() {
-            stage.commit().await?;
-        }
-        Ok(())
+        crate::core::io::confirm_upload_source(local_src, &snapshot).await?;
+        staging.commit().await
     }
     .await;
-    if let Some(stage) = staging.as_ref() {
-        stage.cleanup().await;
-    }
+    staging.cleanup().await;
     result
 }
 
@@ -464,8 +414,8 @@ where
         on_progress(n as u64);
     }
     if transferred != file_size {
-        return Err(BcmrError::InvalidInput(format!(
-            "upload ended at {transferred} bytes, expected {file_size}"
+        return Err(BcmrError::unexpected_eof(format!(
+            "SSH upload ended at {transferred} bytes, expected {file_size}"
         )));
     }
     Ok(())
@@ -631,12 +581,13 @@ pub async fn ensure_remote_directories(directories: &[RemotePath]) -> Result<(),
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            let output = ssh_command(&target)
-                .arg(format!("mkdir -p {arguments}"))
-                .output()
-                .await?;
+            let output = super::ssh_cmd::capture_metadata(
+                ssh_command(&target).arg(format!("mkdir -p {arguments}")),
+            )
+            .await?;
             if !output.status.success() {
-                return Err(BcmrError::InvalidInput(ssh_error_message(
+                return Err(BcmrError::InvalidInput(command_error_message(
+                    output.status,
                     &String::from_utf8_lossy(&output.stderr),
                     &format!("Failed to create remote directory tree '{}'", chunk[0]),
                 )));

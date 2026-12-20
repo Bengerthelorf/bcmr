@@ -3,12 +3,11 @@
 use super::{preserve_directories, progress_mode, transfer_options_from_cli, DirectoryTransfer};
 use crate::cli::Commands;
 use crate::commands::copy::{create_symlink_replacing, SymlinkKind};
-use crate::core::error::BcmrError;
 use crate::core::interrupt;
 use crate::core::remote::move_delivery::{self, Content, Target};
 use crate::core::remote::{self, parse_remote_path, RemotePath};
 use crate::core::traversal;
-use crate::ui::runner::{ProgressCancellation, ProgressRunner};
+use crate::ui::runner::ProgressRunner;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
@@ -24,67 +23,6 @@ enum Leaf {
         target: String,
         kind: SymlinkKind,
     },
-}
-
-struct UiInterruptTask(tokio::task::JoinHandle<()>);
-
-impl Drop for UiInterruptTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-fn check_cancel(cancel: &ProgressCancellation) -> Result<()> {
-    if cancel.is_cancelled() {
-        interrupt::request();
-    }
-    interrupt::check()?;
-    Ok(())
-}
-
-/// Fingerprint the actual completed file, including a destination reused by
-/// resume. Preserve -p access time through the same descriptor used for hashing.
-async fn local_delivery_hash(path: &Path, preserve_atime: bool) -> Result<String, BcmrError> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-
-        interrupt::check()?;
-        let mut file = move_delivery::open_local_witness(&path, preserve_atime)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(BcmrError::InvalidInput(format!(
-                "delivered move payload '{}' is not a regular file",
-                path.display()
-            )));
-        }
-        let result = (|| {
-            let mut hasher = blake3::Hasher::new();
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                interrupt::check()?;
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..count]);
-            }
-            Ok::<_, BcmrError>(hasher.finalize().to_hex().to_string())
-        })();
-        let restore = if preserve_atime {
-            filetime::set_file_handle_times(
-                &file,
-                Some(filetime::FileTime::from_last_access_time(&metadata)),
-                None,
-            )
-        } else {
-            Ok(())
-        };
-        let hash = result?;
-        restore?;
-        Ok(hash)
-    })
-    .await?
 }
 
 fn remote_child(root: &RemotePath, relative: &str) -> RemotePath {
@@ -127,13 +65,15 @@ pub(super) fn local_link_kind(_metadata: &std::fs::Metadata) -> SymlinkKind {
     SymlinkKind::File
 }
 
-/// `dest` already has tilde/directory inference resolved and overwrite approval
-/// has already been obtained by the caller. This function does not prompt.
+/// The caller resolves tilde and container intent. Confirm overwrites here
+/// against the same link-aware inventory used for publication.
 pub(super) async fn handle_link_copy(
     args: &Commands,
     sources: &[PathBuf],
     dest: &Path,
     excludes: &[regex::Regex],
+    selection: Option<&crate::app::move_cleanup::MoveCleanupPlan>,
+    preparing: Option<ProgressRunner>,
 ) -> Result<()> {
     interrupt::check()?;
     let remote_dest = parse_remote_path(&dest.to_string_lossy());
@@ -143,6 +83,7 @@ pub(super) async fn handle_link_copy(
     let mut leaves = Vec::<Leaf>::new();
 
     if let Some(destination) = &remote_dest {
+        let inventory = selection.map(|plan| plan.local_inventory()).transpose()?;
         let selected = sources
             .iter()
             .filter(|source| !traversal::is_copy_excluded(source, source, excludes))
@@ -154,7 +95,14 @@ pub(super) async fn handle_link_copy(
                 bail!("remote-to-remote transfers are not supported");
             }
             let target = super::resolve_upload_remote(source, destination, multi);
-            for entry in traversal::copy_walk(source, args.is_recursive(), 0, true, excludes) {
+            for entry in traversal::transfer_walk(
+                source,
+                args.is_recursive(),
+                false,
+                true,
+                excludes,
+                inventory.as_ref(),
+            ) {
                 interrupt::check()?;
                 let entry = entry?;
                 let path = entry.path();
@@ -202,8 +150,10 @@ pub(super) async fn handle_link_copy(
             interrupt::check()?;
             let remote = parse_remote_path(&source.to_string_lossy())
                 .ok_or_else(|| anyhow::anyhow!("mixed local/remote sources are not supported"))?;
-            let inventory =
-                interrupt::read_only(remote::inventory_remote(&remote, true, excludes)).await?;
+            let inventory = crate::app::move_cleanup::MoveCleanupPlan::remote_inventory(
+                selection, &remote, true, excludes,
+            )
+            .await?;
             let Some(root) = inventory.first() else {
                 continue;
             };
@@ -221,7 +171,7 @@ pub(super) async fn handle_link_copy(
                 if let Some(link_target) = entry.link_target {
                     // POSIX links have no intrinsic file/directory kind. On
                     // Windows, detect a live directory target for its API.
-                    let kind = if cfg!(windows) && remote::remote_path_is_directory(&remote).await {
+                    let kind = if cfg!(windows) && remote::remote_directory_probe(&remote).await? {
                         SymlinkKind::Directory
                     } else {
                         SymlinkKind::File
@@ -247,6 +197,39 @@ pub(super) async fn handle_link_copy(
             }
         }
     }
+
+    if !upload || sources.len() > 1 || args.can_replace_target() {
+        use crate::core::destination::NameRules;
+        let rules = if upload {
+            NameRules::remote(args.can_replace_target())
+        } else {
+            NameRules::local(dest)
+        };
+        let dirs = directories.iter().map(|entry| {
+            (
+                super::target_path(upload, &entry.local_path, &entry.remote),
+                true,
+            )
+        });
+        let files = leaves.iter().map(|leaf| match leaf {
+            Leaf::Link { local, remote, .. } | Leaf::File { local, remote, .. } => {
+                (super::target_path(upload, local, remote), false)
+            }
+        });
+        crate::core::destination::validate_targets(dirs.chain(files), rules)?;
+    }
+
+    use super::endpoint::Kind;
+    super::preflight::confirm_remote_overwrites(
+        args,
+        upload,
+        &directories,
+        leaves.iter().map(|leaf| match leaf {
+            Leaf::File { local, remote, .. } => (local.as_path(), remote, Kind::File),
+            Leaf::Link { local, remote, .. } => (local.as_path(), remote, Kind::Link),
+        }),
+    )
+    .await?;
 
     if moving && args.is_preserve() {
         use super::endpoint::Endpoint;
@@ -303,21 +286,33 @@ pub(super) async fn handle_link_copy(
         }
     }
     interrupt::check()?;
+    drop(preparing);
+    crate::ui::operation::set_backend("ssh");
     if args.is_dry_run() {
         if crate::config::is_json_mode() {
-            return super::finish_json_operation(if upload {
-                "Uploading (dry run)"
-            } else {
-                "Downloading (dry run)"
-            });
+            super::emit_tree_plan(&directories, &[], upload)?;
+            for leaf in &leaves {
+                match leaf {
+                    Leaf::File {
+                        local,
+                        remote,
+                        size,
+                    } => super::emit_transfer_plan(local, remote, upload, "file", Some(*size))?,
+                    Leaf::Link { local, remote, .. } => {
+                        super::emit_transfer_plan(local, remote, upload, "symlink", None)?
+                    }
+                }
+            }
+            return Ok(());
         }
+        use crate::ui::utils::{terminal_path, terminal_text};
         for directory in &directories {
             println!(
                 "Dry-run: would create directory {}",
                 if upload {
-                    directory.remote.display()
+                    terminal_text(&directory.remote.display()).into_owned()
                 } else {
-                    directory.local_path.display().to_string()
+                    terminal_path(&directory.local_path).into_owned()
                 }
             );
         }
@@ -326,14 +321,14 @@ pub(super) async fn handle_link_copy(
                 Leaf::File { local, remote, .. } => println!(
                     "Dry-run: would copy {} -> {}",
                     if upload {
-                        local.display().to_string()
+                        terminal_path(local).into_owned()
                     } else {
-                        remote.display()
+                        terminal_text(&remote.display()).into_owned()
                     },
                     if upload {
-                        remote.display()
+                        terminal_text(&remote.display()).into_owned()
                     } else {
-                        local.display().to_string()
+                        terminal_path(local).into_owned()
                     }
                 ),
                 Leaf::Link {
@@ -344,9 +339,9 @@ pub(super) async fn handle_link_copy(
                 } => println!(
                     "Dry-run: would preserve symbolic link {} -> {:?}",
                     if upload {
-                        remote.display()
+                        terminal_text(&remote.display()).into_owned()
                     } else {
-                        local.display().to_string()
+                        terminal_path(local).into_owned()
                     },
                     target
                 ),
@@ -382,15 +377,16 @@ pub(super) async fn handle_link_copy(
         crate::config::is_json_mode(),
     )?;
     runner.set_operation_type(if upload { "Uploading" } else { "Downloading" });
-    runner.set_verify_mode(args.is_verify());
-    let cancel = runner.cancellation_handle();
-    let ui_cancel = cancel.clone();
-    let _ui_interrupt = UiInterruptTask(tokio::spawn(async move {
-        ui_cancel.cancelled().await;
-        interrupt::request();
-    }));
+    runner.set_total_items(leaves.len());
+    if leaves.iter().any(|leaf| matches!(leaf, Leaf::Link { .. })) {
+        runner.includes_links();
+    }
+    runner.set_files_found(leaves.len() as u64);
+    runner.set_verify_mode(
+        args.is_verify() && leaves.iter().any(|leaf| matches!(leaf, Leaf::File { .. })),
+    );
     let result = async {
-        check_cancel(&cancel)?;
+        interrupt::check()?;
         if upload {
             remote::ensure_remote_directories(
                 &directories
@@ -401,7 +397,7 @@ pub(super) async fn handle_link_copy(
             .await?;
         } else {
             for directory in &directories {
-                check_cancel(&cancel)?;
+                interrupt::check()?;
                 if args.is_sync() {
                     crate::core::io::create_dir_all_durable_async(&directory.local_path).await?;
                 } else {
@@ -411,7 +407,7 @@ pub(super) async fn handle_link_copy(
         }
         let options = transfer_options_from_cli(args);
         for leaf in leaves {
-            check_cancel(&cancel)?;
+            interrupt::check()?;
             if !upload && args.is_sync() {
                 let local = match &leaf {
                     Leaf::File { local, .. } | Leaf::Link { local, .. } => local,
@@ -443,7 +439,7 @@ pub(super) async fn handle_link_copy(
                             // Source ctime/identity remains guarded by the
                             // captured local manifest. Validate these expected
                             // bytes at the remote destination after quarantine.
-                            let hash = local_delivery_hash(&local, false).await?;
+                            let hash = move_delivery::local_delivery_hash(&local, false).await?;
                             move_delivery::remember_local(
                                 &local,
                                 Target::Remote(remote),
@@ -454,7 +450,9 @@ pub(super) async fn handle_link_copy(
                     } else {
                         remote::download_file(&remote, &local, callbacks, size, &options).await?;
                         if moving {
-                            let hash = local_delivery_hash(&local, args.is_preserve()).await?;
+                            let hash =
+                                move_delivery::local_delivery_hash(&local, args.is_preserve())
+                                    .await?;
                             move_delivery::remember(
                                 &remote,
                                 Target::Local(local),
@@ -516,23 +514,28 @@ pub(super) async fn handle_link_copy(
                     }
                 }
             }
-            check_cancel(&cancel)?;
+            runner.inc_items_processed();
+            interrupt::check()?;
         }
         if args.is_preserve() {
-            check_cancel(&cancel)?;
+            interrupt::check()?;
             preserve_directories(&directories, upload, args.is_sync()).await?;
         }
-        check_cancel(&cancel)?;
+        interrupt::check()?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
     match result {
         Ok(()) => {
+            crate::ui::operation::record_directories(directories.len());
             runner.finish_ok()?;
-            check_cancel(&cancel)
+            interrupt::check().map_err(Into::into)
         }
         Err(error) => {
-            let error = check_cancel(&cancel).err().unwrap_or(error);
+            let error = interrupt::check()
+                .err()
+                .map(anyhow::Error::from)
+                .unwrap_or(error);
             runner.finish_with_error(&error.to_string());
             Err(error)
         }

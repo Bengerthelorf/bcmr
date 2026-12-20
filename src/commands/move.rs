@@ -5,8 +5,9 @@ use crate::core::io as durable_io;
 use crate::core::move_file::{rename_no_replace, LocalCleanupPlan};
 use crate::core::traversal;
 use crate::ui::display::{print_dry_run, ActionType};
+use crate::ui::runner::ProgressHandle;
+use crate::ui::utils::terminal_path;
 
-pub use copy::FileToOverwrite;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
@@ -23,14 +24,8 @@ pub(crate) fn refuse_same_file_move(src: &Path, dst: &Path) -> std::result::Resu
     // Preserve the existing protection against replacing a link's own target.
     // Two distinct link entries may share a referent, and an unavailable
     // referent must not prevent moving a dangling or cyclic link object.
-    let same_referent = source_is_link != destination_is_link
-        && match (
-            same_file::Handle::from_path(src),
-            same_file::Handle::from_path(dst),
-        ) {
-            (Ok(source), Ok(destination)) => source == destination,
-            _ => false,
-        };
+    let same_referent =
+        source_is_link != destination_is_link && crate::core::move_file::same_referent(src, dst);
     if same_spelling || same_entry || same_referent {
         return Err(BcmrError::InvalidInput(format!(
             "cannot move '{}' onto the same file '{}'",
@@ -60,40 +55,89 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     }
 }
 
-pub async fn check_overwrites(
-    sources: &[PathBuf],
-    dst: &Path,
-    recursive: bool,
-    cli: &Commands,
-    excludes: &[regex::Regex],
-) -> std::result::Result<Vec<FileToOverwrite>, BcmrError> {
-    copy::check_overwrites(sources, dst, recursive, cli, excludes).await
-}
-
-pub async fn get_total_size(
+pub async fn source_sizes(
     sources: &[PathBuf],
     recursive: bool,
-    cli: &Commands,
     excludes: &[regex::Regex],
-) -> std::result::Result<u64, BcmrError> {
-    copy::get_total_size(sources, recursive, cli, excludes).await
+    progress: Option<ProgressHandle>,
+) -> Result<(u64, Vec<u64>), BcmrError> {
+    let sources = sources.to_vec();
+    let excludes = excludes.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut total = 0u64;
+        let mut count = 0u64;
+        let mut sizes = Vec::with_capacity(sources.len());
+        for source in sources {
+            let start = total;
+            let selected = |entry: &walkdir::DirEntry| {
+                !traversal::is_copy_excluded(&source, entry.path(), &excludes)
+            };
+            let walk = walkdir::WalkDir::new(&source).follow_root_links(false);
+            for entry in walk.into_iter().filter_entry(selected) {
+                crate::core::interrupt::check()?;
+                let entry = entry?;
+                let kind = entry.file_type();
+                if kind.is_dir() {
+                    if !recursive {
+                        return Err(BcmrError::InvalidInput(format!(
+                            "Source '{}' is a directory. Use -r flag for recursive move.",
+                            source.display()
+                        )));
+                    }
+                    continue;
+                }
+                if kind.is_file() {
+                    let metadata = entry.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(BcmrError::InvalidInput(format!(
+                            "source type changed during scan: '{}'",
+                            entry.path().display()
+                        )));
+                    }
+                    total = total.checked_add(metadata.len()).ok_or_else(|| {
+                        BcmrError::InvalidInput("selected source size exceeds u64".into())
+                    })?;
+                } else if !kind.is_symlink() {
+                    return Err(BcmrError::InvalidInput(format!(
+                        "unsupported source entry '{}'",
+                        entry.path().display()
+                    )));
+                }
+                count += 1;
+                if count.is_multiple_of(64) {
+                    if let Some(handle) = &progress {
+                        handle.set_files_found(count);
+                    }
+                }
+            }
+            sizes.push(total - start);
+        }
+        if let Some(handle) = progress {
+            handle.set_files_found(count);
+        }
+        Ok((total, sizes))
+    })
+    .await?
 }
 
-pub async fn move_path<F>(
+pub enum MoveOutcome {
+    Renamed,
+    CopiedFiles,
+    NoFilePayload,
+}
+
+pub async fn move_path(
     src: &Path,
     dst: &Path,
     cli: &Commands,
     excludes: &[regex::Regex],
-    progress_callback: F,
-    on_new_file: impl Fn(&str, u64) + Send + Sync + 'static + Clone,
-    on_reflink: impl Fn() + Send + Sync + 'static + Clone,
-) -> std::result::Result<(), BcmrError>
-where
-    F: Fn(u64) + Send + Sync + Clone + 'static,
-{
+    progress: &ProgressHandle,
+    approval: Option<&copy::OverwriteApproval>,
+    source_size: u64,
+) -> Result<MoveOutcome, BcmrError> {
     let recursive = cli.is_recursive();
     if traversal::is_copy_excluded(src, src, excludes) {
-        return Ok(());
+        return Ok(MoveOutcome::NoFilePayload);
     }
     let source_metadata = match src.symlink_metadata() {
         Ok(metadata) => metadata,
@@ -122,24 +166,63 @@ where
 
         refuse_same_file_move(src, &dst_path)?;
 
-        let destination_exists = dst_path.symlink_metadata().is_ok();
+        let original = copy::DestinationObservation::capture_for_replacement(&dst_path)?;
+        if let Some(approval) = approval {
+            approval.check(&dst_path)?;
+        }
+        let destination_exists = original.is_some();
+        // An explicit prefix request on an existing file must survive the
+        // same-filesystem shortcut, including when -f was supplied. Keep
+        // ordinary resume's existing no-clobber guard unless forced.
+        if destination_exists
+            && source_metadata.is_file()
+            && ((cli.is_append() && !cli.is_strict())
+                || (cli.is_force() && (cli.is_resume() || cli.is_strict())))
+        {
+            if cli.is_dry_run() {
+                let plan =
+                    copy::plan_copy_exact(src, &dst_path, false, true, excludes, None).await?;
+                copy::dry_run_plan(&plan, cli)?;
+                return Ok(MoveOutcome::NoFilePayload);
+            }
+            return copy_exact_and_cleanup(src, &dst_path, cli, excludes, progress, approval).await;
+        }
         if cli.is_dry_run() {
-            print_dry_run(
-                if destination_exists {
-                    ActionType::Overwrite
-                } else {
-                    ActionType::Move
-                },
-                &src.to_string_lossy(),
-                Some(&dst_path.to_string_lossy()),
-            );
-            return Ok(());
+            let action = if destination_exists {
+                ActionType::Overwrite
+            } else {
+                ActionType::Move
+            };
+            if crate::config::is_json_mode() {
+                crate::ui::json::emit_path_plan(
+                    &action.to_string().to_ascii_lowercase(),
+                    src,
+                    Some(&dst_path),
+                    if source_metadata.is_file() {
+                        "file"
+                    } else {
+                        "symlink"
+                    },
+                    source_metadata.is_file().then_some(source_metadata.len()),
+                )?;
+            } else {
+                print_dry_run(
+                    action,
+                    &src.to_string_lossy(),
+                    Some(&dst_path.to_string_lossy()),
+                )?;
+            }
+            return Ok(MoveOutcome::NoFilePayload);
         }
         if destination_exists && !cli.is_force() {
             return Err(BcmrError::TargetExists(dst_path));
         }
 
-        let file_size = source_metadata.len();
+        let file_size = if source_metadata.is_file() {
+            source_metadata.len()
+        } else {
+            0
+        };
         let file_name = src
             .file_name()
             .unwrap_or_default()
@@ -159,29 +242,21 @@ where
             durable_io::durable_sync(&std::fs::File::open(src)?)?;
         }
         #[cfg(feature = "test-support")]
-        if matches!(
-            cli.get_test_mode(),
-            crate::cli::TestMode::CreateDestinationBeforeFinalize
-        ) {
-            fs::write(&dst_path, b"concurrent target").await?;
-        }
-        let rename_result = if cli.is_force() {
-            fs::rename(src, &dst_path).await
-        } else {
-            rename_no_replace(src, &dst_path)
-        };
+        copy::inject_destination_change(&dst_path, &cli.get_test_mode())?;
+        crate::core::interrupt::check()?;
+        let rename_result =
+            if let Some(original) = original.filter(|_| cli.is_force() && !cli.is_append()) {
+                if !original.matches_path(&dst_path)? {
+                    return Err(BcmrError::DestinationChanged(dst_path));
+                }
+                std::fs::rename(src, &dst_path)
+            } else {
+                rename_no_replace(src, &dst_path)
+            };
         if let Err(e) = rename_result {
             if is_cross_device_error(&e) {
-                copy_exact_and_cleanup(
-                    src,
-                    &dst_path,
-                    cli,
-                    excludes,
-                    progress_callback.clone(),
-                    on_new_file.clone(),
-                    on_reflink.clone(),
-                )
-                .await?;
+                return copy_exact_and_cleanup(src, &dst_path, cli, excludes, progress, approval)
+                    .await;
             } else if crate::core::move_file::is_target_exists(&e) {
                 return Err(BcmrError::TargetExists(dst_path));
             } else {
@@ -191,10 +266,14 @@ where
             if cli.is_sync() {
                 sync_rename_parents(src, &dst_path)?;
             }
-            on_new_file(&file_name, file_size);
-            progress_callback(file_size);
+            progress.set_current_file(&file_name, file_size);
+            progress.inc_renamed(file_size);
             if cli.is_verbose() {
-                eprintln!("renamed '{}' -> '{}'", src.display(), dst_path.display());
+                eprintln!(
+                    "renamed '{}' -> '{}'",
+                    terminal_path(src),
+                    terminal_path(dst_path.as_ref())
+                );
             }
         }
     } else if recursive && source_metadata.is_dir() {
@@ -217,8 +296,9 @@ where
             )));
         }
         if cli.is_dry_run() {
-            let plan = copy::plan_copy_exact(src, &new_dst, true, true, excludes).await?;
-            return copy::dry_run_plan(&plan, cli);
+            let plan = copy::plan_copy_exact(src, &new_dst, true, true, excludes, None).await?;
+            copy::dry_run_plan(&plan, cli)?;
+            return Ok(MoveOutcome::NoFilePayload);
         }
         let destination_exists = match new_dst.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
@@ -227,18 +307,8 @@ where
             Err(error) => return Err(error.into()),
         };
         if !excludes.is_empty() || destination_exists {
-            copy_exact_and_cleanup(
-                src,
-                &new_dst,
-                cli,
-                excludes,
-                progress_callback.clone(),
-                on_new_file.clone(),
-                on_reflink.clone(),
-            )
-            .await?;
+            return copy_exact_and_cleanup(src, &new_dst, cli, excludes, progress, approval).await;
         } else {
-            let dir_size = copy::get_total_size(&[src.to_path_buf()], true, cli, excludes).await?;
             let dir_name = src
                 .file_name()
                 .unwrap_or_default()
@@ -258,16 +328,10 @@ where
 
             if let Err(e) = rename_no_replace(src, &new_dst) {
                 if is_cross_device_error(&e) {
-                    copy_exact_and_cleanup(
-                        src,
-                        &new_dst,
-                        cli,
-                        excludes,
-                        progress_callback.clone(),
-                        on_new_file.clone(),
-                        on_reflink.clone(),
+                    return copy_exact_and_cleanup(
+                        src, &new_dst, cli, excludes, progress, approval,
                     )
-                    .await?;
+                    .await;
                 } else if crate::core::move_file::is_target_exists(&e) {
                     return Err(BcmrError::TargetExists(new_dst));
                 } else {
@@ -277,10 +341,14 @@ where
                 if cli.is_sync() {
                     sync_rename_parents(src, &new_dst)?;
                 }
-                on_new_file(&dir_name, dir_size);
-                progress_callback(dir_size);
+                progress.set_current_file(&dir_name, source_size);
+                progress.inc_renamed(source_size);
                 if cli.is_verbose() {
-                    eprintln!("renamed '{}' -> '{}'", src.display(), new_dst.display());
+                    eprintln!(
+                        "renamed '{}' -> '{}'",
+                        terminal_path(src),
+                        terminal_path(new_dst.as_ref())
+                    );
                 }
             }
         }
@@ -293,30 +361,37 @@ where
         return Err(BcmrError::SourceNotFound(src.to_path_buf()));
     };
 
-    Ok(())
+    Ok(MoveOutcome::Renamed)
 }
 
-async fn copy_exact_and_cleanup<F>(
+async fn copy_exact_and_cleanup(
     source: &Path,
     destination: &Path,
     cli: &Commands,
     excludes: &[regex::Regex],
-    progress_callback: F,
-    on_new_file: impl Fn(&str, u64) + Send + Sync + 'static,
-    on_reflink: impl Fn() + Send + Sync + 'static,
-) -> Result<(), BcmrError>
-where
-    F: Fn(u64) + Send + Sync + Clone + 'static,
-{
-    let cleanup = LocalCleanupPlan::capture(&[source.to_path_buf()], excludes)?;
-    let plan =
-        copy::plan_copy_exact(source, destination, cli.is_recursive(), true, excludes).await?;
-    copy::execute_plan(&plan, cli, progress_callback, on_new_file, on_reflink).await?;
+    progress: &ProgressHandle,
+    approval: Option<&copy::OverwriteApproval>,
+) -> Result<MoveOutcome, BcmrError> {
+    let mut cleanup = LocalCleanupPlan::capture_for_transfer(&[source.to_path_buf()], excludes)?;
+    let plan = copy::plan_copy_exact(
+        source,
+        destination,
+        cli.is_recursive(),
+        true,
+        excludes,
+        Some(cleanup.transfer_inventory()?),
+    )
+    .await?;
+    copy::execute_plan(&plan, cli, progress, Some(&mut cleanup), approval).await?;
     cleanup.remove().await?;
     if cli.is_sync() {
         sync_rename_parents(source, destination)?;
     }
-    Ok(())
+    Ok(if plan.has_regular_files() {
+        MoveOutcome::CopiedFiles
+    } else {
+        MoveOutcome::NoFilePayload
+    })
 }
 
 fn sync_rename_parents(source: &Path, destination: &Path) -> Result<(), BcmrError> {

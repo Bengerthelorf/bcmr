@@ -42,7 +42,11 @@ bcmr copy -r user@host:/remote/dir/ ./local/
 
 普通 SSH 传输按 SSH 登录用户的文件权限访问路径，包括挂载磁盘上的绝对路径，以及从家目录指向这些磁盘的软链接，无需额外复制参数或安装配置。相对路径（`host:file`、`host:.`、`host:`）仍以远端家目录为基准，`~/` 的含义保持不变。
 
-客户端连接 POSIX 主机时会启动 `bcmr serve --root /`，并在协议请求中将相对路径解析为远端家目录下的路径。要使用这一行为，需要更新**执行 `bcmr copy` / `bcp` 的电脑**；仅更新远端程序不会改变旧客户端的启动命令。独立启动的 `bcmr serve`（包括 `--listen`）仍默认限制在家目录；显式 `serve --root DIR` 仍会拒绝越界路径和软链接。`--root` 是每次启动 serve 的参数，不是安装配置，也不会提升用户权限。
+客户端连接 POSIX 主机时会启动 `bcmr serve --root /`，并在协议请求中将相对路径解析为远端家目录下的路径。要使用这一行为，需要更新**执行 `bcmr copy` 或 `bcp` 的电脑**。仅更新远端程序不会改变旧客户端的启动命令。通过标准输入输出独立启动的 `bcmr serve` 默认限制在家目录。显式 `--root DIR` 会将路径和链接限制在 `DIR` 内，只影响当前进程，不会提升用户权限。
+
+### 本地测试监听
+
+隐藏的 `bcmr serve --listen` **不验证对端身份**。它只接受回环地址，并要求使用 `--root` 指定已有的独立测试目录。文件系统根目录、家目录及家目录的上级目录会被拒绝。任何能连接该端口的本机进程都能读写目录中的文件。只在可信机器上使用可丢弃的测试数据，请勿将端口转发到外部。旧的 `BCMR_UNSAFE_LAN_LISTEN` 开关已停用。远程传输应使用 SSH，需要时可经 SSH 协商带认证的直连通道。
 
 ## 并行传输
 
@@ -59,24 +63,17 @@ bcmr copy -r -P 8 ./large_dataset/ user@host:/data/
 bcmr copy -P 3 user@host:/data/a.bin user@host:/data/b.bin ./local/
 ```
 
-默认并行数通过 `[scp] parallel_transfers` 配置（默认：4）。
-Serve 模式的目录批次最多使用这么多条相互独立的 SSH 会话。
-即使 `-P` 更大，单文件上传也只建立一条会话，因为生产路径不会
-为了分片而牺牲可见目标文件的崩溃安全性。
+`-P` 与 `[scp] parallel_transfers` 的取值为 1–128，默认上限 4。单文件上传使用一条数据会话。通过 `--direct=direct -P 4 -V` 下载至少 64 MiB 的文件时，可分段并行传输，并在发布前验证组装后的文件。
 
-TUI 和纯文本模式均会显示每个 worker 的状态：
+直连无法建立时可尝试 SSH 上的 serve。部分会话建立成功时可沿用正常连接。加密验证失败会停止，开始传输后不会换后端重放。经跳板机时可指定 `--direct=ssh -P 1`。SFTP 子系统默认允许 32 个在途请求，每个数据包最多 32 KiB。`BCMR_SFTP_REQUESTS` 可设为 1–128，设为 1 即为串行模式。详见[传输后端](./transfer-backends.md)。
 
-```
-Uploading: [████████░░░░░░░░░░░░░░░░░░] 42% [3/4w]
-150 MiB / 350 MiB | 45.5 MiB/s | ETA: 04:32
-[1] large.iso 53% | [2] backup.tar 78% | [3] data.csv 12% | [4] idle
-```
+[行内进度](./progress-display.md)显示实际后端与活跃文件，同一大文件的并行分段仍按一个文件展示。plain 汇总整条命令。JSON 给出 `backend` 和可选的 `fallback_reasons`。
 
 ## 压缩
 
 BCMR 有**两套独立**的压缩层，请区分：
 
-### SSH 层（传统 SCP 路径）
+### SSH 层（传统 SSH 命令流 路径）
 
 远端没有安装 bcmr，传输回退到传统 SSH 通道时，SSH 传输层可以用 zlib 压缩。在 `[scp]` 中配置：
 
@@ -90,7 +87,7 @@ BCMR 有**两套独立**的压缩层，请区分：
 
 ### 线路层（serve 协议，`--compress`）
 
-双方都能说 [serve 协议](#serve-协议加速传输) 时，握手阶段协商出每块用 LZ4 还是 Zstd 压缩。这是**独立于并快于** SSH 自带的 zlib — Zstd-3 在源码风格文本上达到 ~320 MB/s 编码、~5× 缩减，zlib 的吞吐只有它的约 1/10。
+两端支持 [serve 协议](#serve-协议加速传输) 时，会在握手阶段协商 LZ4、Zstd 或不压缩。它与 SSH 压缩分别配置。实际速度取决于数据可压缩性、CPU 和链路带宽。对已经压缩过的文件，可先用 `--compress=none` 对照测量。
 
 | `--compress` 模式 | 客户端通告的 caps | 协商结果 |
 |---|---|---|
@@ -108,7 +105,7 @@ BCMR 有**两套独立**的压缩层，请区分：
 二进制帧协议。它消除逐文件 SSH 进程开销，并支持服务端哈希计算。
 
 当前线路协议版本是 v2，并且有意不接受 v1 的 PUT 语义。远端没有
-bcmr 或协议版本不匹配时，bcmr 会显示回退警告并使用传统 SCP。
+bcmr 或协议版本不匹配时，bcmr 会显示回退警告并使用传统 SSH 命令流。
 
 ### 在远端安装 bcmr
 
@@ -131,25 +128,22 @@ bcmr deploy A100 4090 --path /usr/bin/bcmr --sudo
 
 `--sudo` 在标准输入和标准错误均连接终端时，通过原生 SSH 终端输入普通 sudo 密码。非交互环境和 `--json` 模式使用 `sudo -n`，缺少免密权限时明确报错。SSH 登录仍使用配置的密钥和批处理模式。
 
-### Serve 协议优势
+部署下载的归档会比对同版本的 SHA-256 清单。安装前先校验暂存的可执行文件，再以登录用户身份检查版本。清单和文件来自同一渠道，不能独立证明发布者身份。详见 [deploy](../../commands/deploy.md)。
 
-| | 传统 SSH | Serve 协议 |
-|---|---|---|
-| 连接建立 | 每个文件一个进程 | 单个持久连接 |
-| 文件列表 | `ssh find`（shell 解析） | 二进制 LIST 消息 |
-| 哈希校验 | 需传回数据到本地 | 服务端直接计算 BLAKE3 |
-| 上传校验 | 需重新下载校验 | 服务端返回写入后的哈希 |
-| 单文件开销 | ~50ms（进程启动） | ~0.1ms（消息帧） |
+serve 可以在远程计算已落盘内容的哈希。传统 SSH 和 SFTP 可能需要通过链路回读数据。
 
 ### 校验远程传输
 
 ```bash
-# 上传并校验完整性
 bcmr copy -V local_file.txt user@host:/backup/
-
-# 使用 serve 协议时，服务端在写入后计算哈希并返回
-# 无需重新传输数据即可完成校验
+bcmr check -V local_file.txt user@host:/backup/
 ```
+
+`copy -V` 会在发布每个目标文件前校验内容。通过 `bcmr serve` 下载时，接收完毕后再计算远端源文件的哈希，与本地暂存文件的哈希比较。这会增加磁盘读取，不用再下载一遍。
+
+SFTP、混合来源复制和中转会把传输内容分别与重新读取的源文件、目标暂存内容比对。远端源文件因此可能经过网络两次。校验回读不受传输数据限速器约束，也不重复计入 `bytes_transferred`。即使进度条已到 100%，也要等待最终结果。
+
+传输中不要原地修改源文件。发布前发现源文件变化时，会停止发布该文件，但这些检查不能创建文件系统快照。`move -V` 的原生重命名不属于内容校验。中断不会撤销已经发布的文件。
 
 ### 原子上传与覆盖策略
 
@@ -188,17 +182,17 @@ dry-run 仍可预览。排除规则、目录属性、移动清理和平台边界
 
 ### 内容寻址去重（`CAP_DEDUP`）
 
-serve 协议自带块级去重：≥ 16 MiB 的 PUT 会先交换每个 4 MiB 块的 BLAKE3 哈希，服务端只要那些不在本地内容寻址存储（CAS）里的块。CAS 路径由 [`BCMR_CAS_DIR` / `BCMR_CAS_CAP_MB`](/zh/guide/configuration#环境变量) 控制。
+serve 协议自带块级去重：支持去重的全新 PUT 达到 16 MiB 时可交换每个 4 MiB 块的 BLAKE3 哈希，服务端只要那些不在本地内容寻址存储（CAS）里的块。CAS 路径由 [`BCMR_CAS_DIR` / `BCMR_CAS_CAP_MB`](/zh/guide/configuration#环境变量) 控制。
 
 从 0.7.1 起，Linux/macOS serve 缓存使用私有权限，并按固定的根目录身份隔离；不同根目录不能复用彼此的块。所有 serve 根目录共享一个容量限额，本地 CAS 保持独立缓存。升级后的首次上传会重新填充这份隔离缓存。FreeBSD、Windows 等其他平台服务端会请求全部数据块，暂不缓存去重块。缓存目录不可用或不安全时，禁用这项加速，普通传输继续。
 
-对每个够大的文件 PUT 自动生效 — 不需要额外 flag 启用。收益在“同一个构建产物反复上传”（开发循环）这种场景最明显：第二次上传跳过服务端已经有的所有块。
+双方协商成功且清单未超过协议上限时才可去重。超限时走普通流式传输。设置带宽上限也可能关闭此优化。重复上传时，命中缓存的块不再发送文件数据，仍有元数据和校验流量。
 
 ```bash
-# 第一次：整个 64 MiB 都走线路
+# 首次上传且没有可复用的块
 bcmr copy build/artifact.bin user@host:/deploy/
 
-# 第二次：每个块都命中 CAS，实际线路字节数接近 0
+# 文件内容未变且所有块仍在缓存时可复用
 bcmr copy build/artifact.bin user@host:/deploy/alt-name.bin
 ```
 
@@ -206,26 +200,14 @@ bcmr copy build/artifact.bin user@host:/deploy/alt-name.bin
 
 ### 快速模式（`--fast`）
 
-用"服务端省 CPU"换取跳过服务端 BLAKE3：
-
-```bash
-# 服务端 Ok 响应里 hash 为 None。
-bcmr copy --fast user@host:/big.bin ./local.bin
-
-# 跟 -V 组合：客户端重新 hash 目标文件
-bcmr copy --fast -V user@host:/big.bin ./local.bin
-```
-
-服务端是 Linux 且 `--compress=none` 同时生效时，`--fast` 额外启用 `splice(2)` 做 file → stdout 零拷贝。splice 实现 [目前并不是所有场景都更快](/ablation/wire-protocol#experiment-14-cap-fast-real-numbers)；`--fast` 诚实记录了这一权衡，详情看 Internals。
-
-默认关闭 — `--fast` 是显式放弃服务端完整性校验。
+默认关闭。`--fast` 请求服务端在 GET 时跳过内容哈希。`-V` 优先，会保留校验。建议先对实际数据和网络测量，再决定是否开启。
 
 ## 工作原理
 
 - 使用现有的 SSH 配置（`~/.ssh/config`、密钥等）
 - 在开始传输前验证 SSH 连接
 - **Serve 模式**：通过 SSH 启动远端 `bcmr serve --root /`，通过 stdin/stdout 的二进制协议通信
-- **传统模式**：默认通过 ControlMaster 复用 SSH 连接；设置 `BCMR_SSH_NO_MULTIPLEX=1` 可关闭
+- **传统模式**：只在同一条命令内通过可信私有套接字复用 SSH 连接。设置 `BCMR_SSH_NO_MULTIPLEX=1` 可关闭复用
 - **Serve 会话池**：显式禁用 ControlMaster，使并行成员使用相互独立的 TCP/加密流
 - 每 15 秒探测无流量的 SSH 会话，连续 20 次无响应后关闭；持续有流量的慢连接不会被误判
 - 同步下载会先一次性解析最深的既存目录前缀；指向有效目录的 symlink home/存储前缀可用，断裂 symlink 会在任何含糊目标被创建前报错

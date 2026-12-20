@@ -16,7 +16,7 @@
 
 <br>
 
-![Demo](img/demo.gif)
+![BCMR 在命令下方并行下载四个文件，完成后收起进度并保留一行校验结果](img/inline.svg)
 
 <br>
 
@@ -28,36 +28,32 @@
 
 ---
 
-## bcmr 做的事，`cp` 和 `scp` 都不做
+## 先选择需要的保证
 
-**默认自带可信的完整性校验。** 每次复制都在 write 过程中流式跑 BLAKE3，而不是额外再扫一遍。`--verify` 会升级为完整的 2-pass 校验；即使不加，resume 时也会逐块核对已发布前缀的当前源与目标内容。`cp` 和 `scp` 根本不 hash；`rsync --checksum` 是可选项且会重扫整个文件。
+```sh
+bcmr copy -rn project backup/             # 先看会处理哪些路径
+bcmr copy -rV project backup/             # 复制并校验普通文件内容
+bcmr check -rV project backup/            # 同大小、同时间戳也核对内容
+bcmr copy --json -V report host:archive/  # 最后一条结果代表整条命令
+```
 
-**开箱即用的崩溃安全续传。** `bcmr copy` 被打断（Ctrl-C、笔记本合盖、网络掉线）后，同一条命令再跑一次就能续上 — 工具会找到 session 文件，重新验证连续的 checkpoint 前缀，然后从证明停止的位置继续。不需要 `--partial --append-verify` 这种组合咒语；只要能证明安全，续传就是默认行为。
+- **内容校验**。`-V` 要求 BLAKE3 回读校验。默认复制允许文件系统加速。递归 `check` 默认可按大小和修改时间跳过读取，严格比对请用 `check -rV`。
+- **恢复传输**。`-C` 复用可验证的检查点，`-s` 对已有前缀做哈希比对。证据不足时可能重新复制。本地 `copy --append` 单独使用只信任长度，前缀来源不确定时请加 `-V` 或改用 `-s`。
+- **发布与持久化**。普通文件先暂存，准备成功后再发布。`--sync` 请求持久化，不支持的组合会明确失败。多文件任务失败时，已完成的文件可能保留。多个来源争用同一目标时，`-f` 也不能消除冲突。
+- **远程复制**。默认通过 SSH 传输，兼容的对端可使用 `bcmr serve` 和可选的加密直连。也可通过 SSH 命令流或 SFTP 子系统传输。详见[传输后端](docs/zh/transfer-backends.md)。
+- **自动化**。`--json` 默认在前台运行。只有 `--background` 才提交后台任务。请结合最终结果和进程退出码判断成败，后台任务可用 `bcmr status ID --watch --json` 跟踪。详见 [Agent 输出约定](docs/ablation/json-schema.md)和 [JSON Schema](docs/ablation/bcmr-events.schema.json)。
 
-**本地和 SSH，共用同一个 CLI。** `bcmr copy a.txt /b/` 和 `bcmr copy a.txt user@host:/b/` 是完全相同的命令、相同的参数 — 不需要在 `cp` / `scp` / `rsync` 之间切上下文。双端都装了 bcmr 时走自有协议 over SSH（可选 AES-256-GCM direct-TCP 数据面，绕开 SSH 单流加密瓶颈）；否则自动回退到 scp。
+BCMR 支持按 4 MiB 整块去重。若需要滚动差分或完整归档，应先确认两边的文件系统能力。Unix 本地复制普通文件时，默认限制新文件权限。显式 `-p` 会恢复源文件普通权限，可能使原本私有的目标变得可读。详见[本地发布与权限](docs/zh/local-remote-semantics.md)。跨主机 `-p` 覆盖普通权限位与时间戳，不能保证复制来源 ACL、硬链接关系和任意扩展属性。
 
-**为人和 AI Agent 同时设计。** `--json` 默认在前台输出 NDJSON，不会偷偷改变执行方式。需要任务在终端关闭后继续时，再显式添加 `--background`；提交事件会返回平台数据目录中的日志路径，`bcmr status <id>` 会将状态分类为 `scanning` / `running` / `done` / `failed` / `interrupted`。
-
-### 什么时候应该用 `rsync`
-
-bcmr 不是 delta-sync 引擎。如果你在 100 GB 文件里只改了 3 MB 而希望只传那 3 MB，用 `rsync --inplace` — 它的 rolling checksum 做字节级 delta。bcmr 的内容寻址去重按整块 4 MiB 匹配，适合"重传整个 artifact"的场景。bcmr 目前也不保留 ACL、BSD 文件标志位、硬链接图谱（`rsync -a` 覆盖这些）；mode、mtime、xattr 是覆盖的。
-
-完整的 rolling-checksum 非目标论证见 [Internals — Non-Goal: Rolling-Checksum Delta-Sync](https://app.snaix.homes/bcmr/ablation/no-rolling-checksum)。能力描述背后的测量见 [技术内幕索引](https://app.snaix.homes/bcmr/ablation/)。
-
----
+[查看本次可靠性复核、实测性能与限制](docs/zh/review-2026-12.md) · [复现基准和测量实际网络](bench/README.md)
 
 ## 亮点
 
-- 📊 **进度显示** — 按终端能力自动选择，也可明确使用 TUI / inline / plain，管道和日志不会混入光标控制
-- 🔄 **断点续传与校验** — 基于会话文件的崩溃安全续传，对源与目标做连续分块证明。BLAKE3 内联哈希，2-pass 验证复制
-- 🌐 **远程复制 (SSH)** — 通过 SSH 上传下载。双端安装 bcmr 时使用二进制 `bcmr serve` 协议加速传输，自动回退至传统 SCP
-- 🗜️ **线路压缩** — `--compress={auto,zstd,lz4,none}`：每块 Zstd / LZ4 在握手时协商，源码类文本可节约 ~5× 带宽，对不可压缩的块自动跳过
-- 🧠 **内容寻址去重** — ≥ 16 MiB 的上传先交换块哈希，服务端只索取本地 CAS 里没有的块。`BCMR_CAS_CAP_MB` 通过 LRU 限制磁盘占用
-- ⚡ **默认并行** — `-j/--jobs` 本地多文件并发（默认 `min(CPU, 8)`）；`-P/--parallel` 独立 SSH 连接；reflink (CoW)、`copy_file_range`、`clonefile` 等内核快速路径
-- 🏷️ **属性保留** — `-p` 同时保留权限、mtime 和扩展属性 (Linux + macOS)
-- 🛡️ **安全操作** — 干运行预览、覆盖提示、正则排除、原子写入与持久 fsync (macOS 使用 `F_FULLFSYNC`)
-- 🤖 **AI Agent 友好** — `--json` 默认前台输出 NDJSON；显式 `--background` 后任务可脱离终端，并通过 `bcmr status` 获取 `scanning`/`running`/`done`/`failed`/`interrupted`
-- 🎨 **可配置** — 通过 TOML 自定义颜色渐变、进度条字符、边框样式
+- [行内进度](docs/zh/progress-display.md)保留命令和历史。短任务只留结果，长任务显示实际后端、速度、ETA 和并行明细。`tui` 是 `inline` 的兼容别名；`auto` 在管道中退回 `plain`。`off` 关闭进度，不跳过操作确认。`--json` 独立输出结构化事件。
+- `bcmr status ID --watch` 用相同的行内布局查看后台任务。Ctrl+C 只退出查看，不取消任务。加 `--progress=plain` 可以按行回放日志。
+- `-j` 限制本地文件并行数，默认上限为 8。`-P` 限制远程并行数，默认 4。两者都允许 1–128。SFTP 独立使用 32 个在途请求，设置 `BCMR_SFTP_REQUESTS=1` 可退回串行。
+- serve 可协商 Zstd 或 LZ4 压缩及内容去重。`--bandwidth-limit` 让多个工作线程共享传输限额。
+- 预览、覆盖确认、来源排除和符号链接处理使用相同的路径选择规则。详见[本地与远程行为](docs/zh/local-remote-semantics.md)。
 
 ## 安装
 
@@ -76,33 +72,16 @@ brew upgrade Bengerthelorf/tap/bcmr
 
 通过 Homebrew 安装时，请使用 brew 升级；仍可用 `bcmr update --check` 查询新版本。内置自更新会识别 Homebrew 安装并给出正确的升级命令。
 
-### 安装脚本 (macOS / Linux)
+### 安装脚本（macOS / Linux）
 
-```bash
-curl -fsSL https://app.snaix.homes/bcmr/install.sh | bash
-```
+在已审阅的仓库检出目录中运行 `bash install.sh`。脚本对照所选发行版的 `sha256sums.txt` 核对下载内容。清单和文件来自同一发布渠道，清单无法独立证明发布者身份。
 
-如果文档站无法访问，可使用仓库中的安装脚本：
+### Windows 和 Cargo
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bengerthelorf/bcmr/main/install.sh | bash
-```
+已安装 Rust 工具链时可用下列命令。手动下载 Windows ZIP 时，请在解压前用 `Get-FileHash -Algorithm SHA256` 与同版本清单中对应的文件名和摘要核对。
 
-### Windows
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Programs\bcmr"
-Invoke-WebRequest https://github.com/Bengerthelorf/bcmr/releases/latest/download/bcmr-x86_64-windows.zip -OutFile "$env:TEMP\bcmr.zip"
-Expand-Archive "$env:TEMP\bcmr.zip" -DestinationPath $dir -Force
-# 然后把 $dir 加入 PATH，或直接使用：cargo install bcmr
-```
-
-ARM64 版本为 `bcmr-aarch64-windows.zip`。
-
-### Cargo
-
-```bash
-cargo install bcmr
+```sh
+cargo install bcmr --locked
 ```
 
 ### 预编译二进制
@@ -136,22 +115,22 @@ bcmr remove -i file1.txt file2.txt    # 交互式
 bcmr copy -r -n projects/ backup/
 
 # 断点续传
-bcmr copy -C large_file.iso /backup/
+bcmr copy -CV large_file.iso /backup/
 
 # SSH 远程复制
 bcmr copy local.txt user@host:/remote/
 bcmr copy user@host:/remote/file.txt ./
 
-# 并行 SCP 传输（4 个工作线程）
+# 并行 SSH 传输
 bcmr copy -P 4 *.bin user@host:/backup/
 bcmr copy -P 8 -r project/ user@host:/backup/
 
 # 对比源与目标差异
-bcmr check -r src/ dst/
+bcmr check -rV src/ dst/
 
 # JSON 输出（适用于 AI Agent / 脚本）
 bcmr copy --json -r src/ dst/         # NDJSON 流式进度
-bcmr check --json -r src/ dst/        # 结构化差异输出
+bcmr check --json -rV src/ dst/        # 结构化差异输出
 bcmr copy --background --json -r src/ dst/  # 后台任务描述与日志
 ```
 
@@ -178,20 +157,17 @@ update_check = "off"     # "off"（默认，不访问网络）、"quiet" 或 "no
 style = "auto"          # "auto"、"tui"、"inline"、"plain" 或 "off"
 
 [progress.theme]
-bar_gradient = ["#CABBE9", "#7E6EAC"]
-bar_complete_char = "█"
-bar_incomplete_char = "░"
-border_color = "#9E8BCA"
-
-[progress.layout]
-box_style = "rounded"    # "rounded", "double", "heavy", "single"
+bar_gradient = ["#A78AF5", "#CDBDFF"]
+bar_complete_char = "━"
+bar_incomplete_char = "─"
+border_color = "#596078"
 
 [copy]
-reflink = "auto"         # "auto" 或 "never"
-sparse = "auto"          # "auto" 或 "never"
+reflink = "auto"         # "auto"、"force" 或 "disable"（兼容 "never"）
+sparse = "auto"          # "auto"、"force" 或 "disable"（兼容 "never"）
 
 [scp]
-parallel_transfers = 4   # 默认并行 SCP 工作线程数
+parallel_transfers = 4   # 默认并行 SSH 传输数
 compression = "auto"     # "auto"、"force" 或 "off"
 ```
 
@@ -204,7 +180,7 @@ compression = "auto"     # "auto"、"force" 或 "off"
 bcmr 站在这些项目的肩膀上 — 它们定义了"SSH 上的文件传输"该有的样子：
 
 - **[mscp](https://github.com/upa/mscp)**（GPL-3.0）— 并行 SSH 连接
-  的思路，使得 `bcmr serve --parallel N` 能够突破 scp 的单流加密
+  的思路，使得 `bcmr copy -P N` 能够突破 scp 的单流加密
   天花板（详见[实验 19](https://app.snaix.homes/bcmr/zh/ablation/wire-protocol)）。
   bcmr 的实现是这一概念在 Rust 中的**独立重写**，**不是衍生作品** —
   没有复制任何代码，只借鉴了架构思路（开 N 条独立 SSH 会话、把文件

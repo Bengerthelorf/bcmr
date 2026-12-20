@@ -50,14 +50,12 @@ pub(crate) async fn get_remote_attrs(
     } else {
         format!("./{}", remote.path)
     };
-    let output = ssh_command(&remote.ssh_target())
-        .arg(format!(
-            "stat -Lc '%X %Y %a' '{}' 2>/dev/null || stat -Lf '%a %m %Lp' '{}'",
-            shell_escape(&path),
-            shell_escape(&path)
-        ))
-        .output()
-        .await?;
+    let output = super::ssh_cmd::capture_metadata(ssh_command(&remote.ssh_target()).arg(format!(
+        "stat -Lc '%X %Y %a' '{}' 2>/dev/null || stat -Lf '%a %m %Lp' '{}'",
+        shell_escape(&path),
+        shell_escape(&path)
+    )))
+    .await?;
 
     if !output.status.success() {
         return Err(BcmrError::InvalidInput(format!(
@@ -171,13 +169,11 @@ pub async fn verify_remote_file(local_src: &Path, remote: &RemotePath) -> Result
     use crate::core::checksum;
 
     let local_path = local_src.to_path_buf();
-    let local_hash = tokio::task::spawn_blocking(move || checksum::calculate_hash(&local_path))
-        .await
-        .map_err(|e| BcmrError::InvalidInput(e.to_string()))??;
-
-    let remote_hash = remote_file_hash(remote, None).await?;
-
-    Ok(local_hash == remote_hash)
+    let (local_hash, remote_hash) = tokio::join!(
+        tokio::task::spawn_blocking(move || checksum::calculate_hash(&local_path)),
+        remote_file_hash(remote, None),
+    );
+    Ok(local_hash.map_err(|e| BcmrError::InvalidInput(e.to_string()))?? == remote_hash?)
 }
 
 fn unix_to_touch_ts(secs: i64) -> String {

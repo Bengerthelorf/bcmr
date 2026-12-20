@@ -1,7 +1,6 @@
 //! Composite source inventory and mutation-free destination validation.
 use super::super::endpoint::{Endpoint, Kind};
 use crate::cli::Commands;
-use crate::commands::copy::FileToOverwrite;
 use crate::commands::copy::SymlinkKind;
 use crate::core::error::BcmrError;
 use crate::core::file_metadata::PortableFileMetadata;
@@ -23,18 +22,26 @@ pub(crate) async fn required(sources: &[PathBuf], dest: &Path) -> Result<bool> {
     let remote_dest = remote::parse_remote_path(&dest.to_string_lossy());
     let mut local = false;
     let mut remote = false;
-    let mut sftp = false;
-    for path in sources.iter().chain(std::iter::once(&dest.to_owned())) {
+    let mut targets = std::collections::HashSet::new();
+    for path in sources {
         if let Some(endpoint) = remote::parse_remote_path(&path.to_string_lossy()) {
-            if sources.contains(path) {
-                remote = true;
-            }
-            sftp |= backend::is_sftp(&endpoint.ssh_target()).await?;
-        } else if sources.contains(path) {
+            remote = true;
+            targets.insert(endpoint.ssh_target());
+        } else {
             local = true;
         }
     }
-    Ok(sftp || (local && remote) || (remote && remote_dest.is_some()))
+    if let Some(endpoint) = &remote_dest {
+        targets.insert(endpoint.ssh_target());
+    }
+    let mut sftp = false;
+    for target in targets {
+        sftp |= backend::is_sftp(&target).await?;
+    }
+    if sftp && backend::automatic() {
+        crate::ui::operation::record_fallback("exec_unavailable");
+    }
+    Ok(sftp || (remote && (local || remote_dest.is_some())))
 }
 
 async fn inventory(
@@ -42,17 +49,20 @@ async fn inventory(
     base: &Endpoint,
     args: &Commands,
     excludes: &[regex::Regex],
+    selection: Option<&crate::app::move_cleanup::MoveCleanupPlan>,
+    local_inventory: Option<&crate::core::traversal::LocalInventory>,
 ) -> Result<Vec<Entry>> {
     let preserve_links = args.is_no_deref() || matches!(args, Commands::Move { .. });
     let mut entries = Vec::new();
     match source {
         Endpoint::Local(root) => {
-            for selected in crate::core::traversal::copy_walk(
+            for selected in crate::core::traversal::transfer_walk(
                 root,
                 args.is_recursive(),
-                0,
+                false,
                 preserve_links,
                 excludes,
+                local_inventory,
             ) {
                 let selected = selected?;
                 let kind = if selected.file_type().is_symlink() {
@@ -127,7 +137,14 @@ async fn inventory(
             }
         }
         Endpoint::Ssh(root) | Endpoint::Sftp(root) => {
-            for selected in remote::inventory_remote(root, preserve_links, excludes).await? {
+            let inventory = crate::app::move_cleanup::MoveCleanupPlan::remote_inventory(
+                selection,
+                root,
+                preserve_links,
+                excludes,
+            )
+            .await?;
+            for selected in inventory {
                 let kind = if selected.link_target.is_some() {
                     Kind::Link
                 } else if selected.is_dir {
@@ -157,7 +174,7 @@ async fn inventory(
                 let link_kind = if kind == Kind::Link {
                     match &selected_source {
                         Endpoint::Ssh(remote) | Endpoint::Sftp(remote)
-                            if remote::remote_path_is_directory(remote).await =>
+                            if remote::remote_directory_probe(remote).await? =>
                         {
                             SymlinkKind::Directory
                         }
@@ -622,7 +639,7 @@ pub(super) async fn validate_link_destination(entry: &Entry) -> Result<()> {
 }
 
 async fn preflight(entries: &[Entry], args: &Commands) -> Result<()> {
-    let mut overwrites = Vec::new();
+    let mut existing_leaf = false;
     let overwrite = args.is_force() || args.is_resume() || args.is_append() || args.is_strict();
     for entry in entries {
         if matches!(args, Commands::Move { .. }) {
@@ -649,6 +666,8 @@ async fn preflight(entries: &[Entry], args: &Commands) -> Result<()> {
         if matches!(entry.target, Endpoint::Sftp(_))
             && existing == Some(Kind::File)
             && entry.kind == Kind::File
+            && !args.is_preserve()
+            && !args.is_sync()
             && (args.is_resume() || args.is_append() || args.is_strict())
             && entry.source.hash(None).await? == entry.target.hash(None).await?
         {
@@ -666,9 +685,9 @@ async fn preflight(entries: &[Entry], args: &Commands) -> Result<()> {
             }
         }
         if entry.kind == Kind::Directory {
-            if existing.is_some() && !entry.target.is_container().await? {
+            if existing.is_some_and(|kind| kind != Kind::Directory) {
                 bail!(
-                    "destination '{}' is not a directory",
+                    "destination '{}' is not a directory or is a symbolic link",
                     entry.target.display()
                 );
             }
@@ -684,12 +703,7 @@ async fn preflight(entries: &[Entry], args: &Commands) -> Result<()> {
                 // Do not weaken the existing atomic security contract.
                 bail!("SFTP v3 cannot preserve an existing file's ACL/xattrs during atomic replacement of '{}'; use --remote-backend=ssh or a new destination path",entry.target.display());
             }
-            if args.should_prompt_for_overwrite() {
-                overwrites.push(FileToOverwrite {
-                    path: entry.target.display().into(),
-                    is_dir: false,
-                });
-            }
+            existing_leaf = true;
         }
         if let (Endpoint::Sftp(_), Some(metadata)) = (&entry.target, entry.metadata) {
             sftp_ops::wire_attrs(metadata)?;
@@ -702,12 +716,38 @@ async fn preflight(entries: &[Entry], args: &Commands) -> Result<()> {
             bail!("--sync cannot guarantee durable local namespace publication on this platform; refusing before transfer");
         }
     }
-    if args.should_prompt_for_overwrite() && !args.is_dry_run() && !overwrites.is_empty() {
-        overwrites.sort_by(|a, b| a.path.cmp(&b.path));
-        overwrites.dedup_by(|a, b| a.path == b.path);
-        if !crate::app::prompts::confirm_overwrite(&overwrites)? {
-            return Err(BcmrError::Cancelled.into());
+    if args.should_prompt_for_overwrite() && !args.is_dry_run() && existing_leaf {
+        let selected =
+            crate::commands::copy::SelectedSources::capture(entries.iter().filter_map(|entry| {
+                match &entry.source {
+                    Endpoint::Local(path) => Some((path.as_path(), entry.kind == Kind::Link)),
+                    _ => None,
+                }
+            }))?;
+        let mut remote = Vec::new();
+        let mut local = Vec::new();
+        for entry in entries {
+            let directory = entry.kind == Kind::Directory;
+            match &entry.target {
+                Endpoint::Ssh(path) => remote.push((path, directory)),
+                Endpoint::Local(path) => local.push((path.as_path(), directory)),
+                Endpoint::Sftp(_) => {}
+            }
         }
+        if !remote.is_empty() {
+            super::super::preflight::confirm_ssh_overwrites(&remote).await?;
+        }
+        if !local.is_empty() {
+            crate::commands::copy::OverwriteApproval::confirm(
+                local.iter().copied().filter(|(_, directory)| !directory),
+            )?;
+            for (path, directory) in local {
+                if directory {
+                    crate::core::destination::validate_merge_directory(path)?;
+                }
+            }
+        }
+        selected.check()?;
     }
     Ok(())
 }
@@ -717,6 +757,7 @@ pub(super) async fn build(
     sources: &[PathBuf],
     dest: &Path,
     excludes: &[regex::Regex],
+    selection: Option<&crate::app::move_cleanup::MoveCleanupPlan>,
 ) -> Result<Vec<Entry>> {
     let destination = Endpoint::parse(dest).await?;
     let container = destination.is_container().await?;
@@ -724,14 +765,27 @@ pub(super) async fn build(
         bail!("multiple sources require a directory destination (existing or ending in '/')");
     }
     let mut entries = Vec::new();
+    let local_inventory = selection.map(|plan| plan.local_inventory()).transpose()?;
     for path in sources {
         let source = Endpoint::parse(path).await?;
-        let base = if container {
+        let contents = match &source {
+            Endpoint::Local(path) => crate::commands::copy::copies_directory_contents(path),
+            Endpoint::Sftp(remote) | Endpoint::Ssh(remote) => remote.file_name() == ".",
+        };
+        let base = if container && !contents {
             destination.join(&source.basename()?)?
         } else {
             destination.clone()
         };
-        let selected = inventory(&source, &base, args, excludes).await?;
+        let selected = inventory(
+            &source,
+            &base,
+            args,
+            excludes,
+            selection,
+            local_inventory.as_ref(),
+        )
+        .await?;
         validate_relationship(
             &source,
             &base,
@@ -742,6 +796,21 @@ pub(super) async fn build(
         .await?;
         entries.extend(selected);
     }
+    use crate::core::destination::NameRules;
+    let rules = match &destination {
+        Endpoint::Local(path) => NameRules::local(path),
+        Endpoint::Sftp(_) | Endpoint::Ssh(_) => NameRules::remote(args.can_replace_target()),
+    };
+    crate::core::destination::validate_targets(
+        entries.iter().map(|entry| {
+            let path = match &entry.target {
+                Endpoint::Local(path) => path.as_path(),
+                Endpoint::Sftp(remote) | Endpoint::Ssh(remote) => Path::new(&remote.path),
+            };
+            (path, entry.kind == Kind::Directory)
+        }),
+        rules,
+    )?;
     preflight(&entries, args).await?;
     Ok(entries)
 }

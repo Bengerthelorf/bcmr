@@ -572,6 +572,7 @@ fn e2e_copy_preserves_existing_on_no_force() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_verified_force_corruption_keeps_existing_destination_and_cleans_stage() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -637,6 +638,7 @@ fn e2e_verified_force_copy_replaces_existing_destination_after_staging() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_snapshot_truncation_never_commits_streaming_delay_or_speed_limit() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -689,6 +691,7 @@ fn e2e_snapshot_truncation_never_commits_streaming_delay_or_speed_limit() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_append_cannot_report_complete_after_the_source_snapshot_shrinks() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -722,6 +725,7 @@ fn e2e_append_cannot_report_complete_after_the_source_snapshot_shrinks() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_active_direct_modes_reject_snapshot_shrink_before_touching_destination() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -785,6 +789,7 @@ fn e2e_active_direct_modes_reject_snapshot_shrink_before_touching_destination() 
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_failed_active_modes_preserve_the_old_destination_and_resume_proof() {
     use std::io::Read;
 
@@ -1275,6 +1280,7 @@ fn e2e_unforced_direct_copy_rejects_a_multi_link_destination() {
 
 #[cfg(unix)]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_direct_copy_revalidates_a_hardlink_created_before_commit() {
     for force in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1335,7 +1341,79 @@ fn e2e_direct_copy_revalidates_a_hardlink_created_before_commit() {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[test]
+fn force_never_claims_a_new_occupant_during_staging() {
+    for layout in [
+        ["--reflink=auto", "--sparse=auto"],
+        ["--reflink=disable", "--sparse=disable"],
+        ["--reflink=disable", "--sparse=auto"],
+    ] {
+        check_force_race(layout);
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn check_force_race(layout: [&str; 2]) {
+    for (injection, expected) in [
+        (
+            "create_destination_before_finalize",
+            "racing destination must survive",
+        ),
+        (
+            "replace_destination_before_finalize",
+            "external replacement must survive",
+        ),
+        #[cfg(unix)]
+        (
+            "create_destination_before_symlink_commit",
+            "racing destination must survive",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input");
+        let dst = dir.path().join("output");
+        #[cfg(unix)]
+        if injection.contains("symlink") {
+            std::os::unix::fs::symlink("other", &src).unwrap();
+        }
+        if !injection.contains("symlink") {
+            fs::write(&src, b"payload").unwrap();
+        }
+        if injection.starts_with("replace") {
+            fs::write(&dst, b"original").unwrap();
+        }
+        let (ok, _, stderr) = run_bcmr_in(
+            dir.path(),
+            &[
+                "copy",
+                "--no-deref",
+                "-fy",
+                layout[0],
+                layout[1],
+                "--test-mode",
+                injection,
+                "input",
+                "output",
+            ],
+        );
+        assert!(!ok, "{injection} with {layout:?} should fail: {stderr}");
+        assert_eq!(
+            fs::read_to_string(&dst).unwrap(),
+            expected,
+            "{injection}: {stderr}"
+        );
+        assert!(src.symlink_metadata().is_ok());
+        assert!(!fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".bcmr.")));
+    }
+}
+
+#[test]
+#[cfg(feature = "test-support")]
 fn e2e_initially_absent_active_destination_remains_no_clobber_at_commit() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -1374,6 +1452,7 @@ fn e2e_initially_absent_active_destination_remains_no_clobber_at_commit() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_observed_active_destination_change_aborts_before_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -1416,6 +1495,7 @@ fn e2e_observed_active_destination_change_aborts_before_replacement() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_preserved_readonly_stage_is_cleaned_after_precommit_change() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -1461,6 +1541,7 @@ fn e2e_preserved_readonly_stage_is_cleaned_after_precommit_change() {
 
 #[cfg(unix)]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_direct_resolution_never_reopens_a_racing_fifo() {
     use std::os::unix::fs::FileTypeExt;
 
@@ -1509,6 +1590,7 @@ fn e2e_direct_resolution_never_reopens_a_racing_fifo() {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_already_complete_rechecks_destination_proof_before_reporting_success() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -1546,6 +1628,7 @@ fn e2e_already_complete_rechecks_destination_proof_before_reporting_success() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_copy_file_range_rejects_a_source_truncated_after_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.bin");
@@ -1999,6 +2082,41 @@ fn e2e_resume_rejects_session_prefix_after_same_identity_source_rewrite() {
         "resume should restart from current source content: {stderr}"
     );
     assert!(files_match(&src, &dst));
+}
+
+#[test]
+fn e2e_sparse_copy_preserves_leading_middle_and_trailing_holes() {
+    use std::io::{Seek, SeekFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("sparse.bin");
+    let stride = 32 * 1024 * 1024;
+    let size = 3 * stride + 137;
+    let mut file = fs::File::create(&source).unwrap();
+    file.seek(SeekFrom::Start(stride - 3)).unwrap();
+    file.write_all(b"first extent").unwrap();
+    file.seek(SeekFrom::Start(2 * stride + 17)).unwrap();
+    file.write_all(b"second extent").unwrap();
+    file.set_len(size).unwrap();
+    drop(file);
+    for mode in ["auto", "force"] {
+        let destination = dir.path().join(mode);
+        let (ok, stdout, stderr) = run_bcmr(&[
+            "copy",
+            "--json",
+            "--reflink=disable",
+            "--sparse",
+            mode,
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ]);
+        assert!(ok, "{stderr}");
+        let result: serde_json::Value =
+            serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(result["bytes_done"], size);
+        assert!(result.get("verified").is_none());
+        assert_eq!(destination.metadata().unwrap().len(), size);
+        assert!(files_match(&source, &destination));
+    }
 }
 
 #[test]
@@ -2636,6 +2754,7 @@ fn e2e_no_deref_overwrite_with_force_replaces() {
 
 #[cfg(unix)]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_no_deref_symlink_create_failure_keeps_existing_regular_file() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("target.txt"), b"target").unwrap();
@@ -2668,6 +2787,7 @@ fn e2e_no_deref_symlink_create_failure_keeps_existing_regular_file() {
 
 #[cfg(unix)]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_no_deref_symlink_create_failure_keeps_existing_symlink() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("new-target.txt"), b"new").unwrap();
@@ -2700,6 +2820,7 @@ fn e2e_no_deref_symlink_create_failure_keeps_existing_symlink() {
 
 #[cfg(unix)]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_no_deref_symlink_commit_failure_keeps_existing_final() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("target.txt"), b"target").unwrap();
@@ -2732,6 +2853,7 @@ fn e2e_no_deref_symlink_commit_failure_keeps_existing_final() {
 
 #[cfg(unix)]
 #[test]
+#[cfg(feature = "test-support")]
 fn e2e_no_deref_noforce_commit_race_preserves_competing_destination() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("target.txt"), b"target").unwrap();

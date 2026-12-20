@@ -45,22 +45,6 @@ pub(super) async fn validate_link_plan(
     Ok(())
 }
 
-fn interrupted() -> anyhow::Error {
-    BcmrError::Io(std::io::Error::new(
-        std::io::ErrorKind::Interrupted,
-        "operation interrupted",
-    ))
-    .into()
-}
-
-fn check_cancel(cancel: &crate::ui::runner::ProgressCancellation) -> Result<()> {
-    if cancel.is_cancelled() {
-        crate::core::interrupt::request();
-    }
-    crate::core::interrupt::check()?;
-    Ok(())
-}
-
 fn remember_delivery(
     entry: &Entry,
     args: &Commands,
@@ -126,7 +110,7 @@ async fn copy_link(entry: &Entry, args: &Commands) -> Result<()> {
                     .symlink(target.as_bytes(), &transaction.payload.path)
                     .await?;
                 transaction.capture_payload().await?;
-                transaction.commit(None).await
+                transaction.commit(None, None, || false).await
             }
             .await;
             let cleanup = transaction.cleanup().await;
@@ -148,12 +132,7 @@ async fn copy_link(entry: &Entry, args: &Commands) -> Result<()> {
     Ok(())
 }
 
-async fn copy_file(
-    entry: &Entry,
-    args: &Commands,
-    progress: &ProgressHandle,
-    cancel: &crate::ui::runner::ProgressCancellation,
-) -> Result<()> {
+async fn copy_file(entry: &Entry, args: &Commands, progress: &ProgressHandle) -> Result<()> {
     let options = super::transfer_options_from_cli(args);
     let captured_hash = if matches!(args, Commands::Move { .. }) {
         match &entry.source {
@@ -166,9 +145,17 @@ async fn copy_file(
     } else {
         None
     };
+    let window =
+        if matches!(entry.source, Endpoint::Sftp(_)) || matches!(entry.target, Endpoint::Sftp(_)) {
+            crate::core::sftp::payload_window()?
+        } else {
+            64 * 1024
+        };
     let existing = entry.target.kind().await?;
     let mut prefix = 0u64;
+    let mut confirmed_hash = None;
     if existing == Some(Kind::File) && (options.resume || options.append || options.strict) {
+        let _verification = options.verify.then(|| progress.verifying());
         let existing_size = match &entry.target {
             Endpoint::Local(path) => path.metadata()?.len(),
             Endpoint::Ssh(remote) | Endpoint::Sftp(remote) => remote::remote_file_size(remote)
@@ -179,13 +166,26 @@ async fn copy_file(
             &options,
             Some(existing_size),
             entry.size,
-            async || entry.target.hash(None).await,
+            async || {
+                let hash = entry.target.hash(None).await?;
+                confirmed_hash = Some(hash.clone());
+                Ok(hash)
+            },
             async || entry.source.hash(None).await,
             async |n| entry.source.hash(Some(n)).await,
         )
         .await?;
         if decision.skip_entirely {
             let hash = entry.target.hash(None).await?;
+            if confirmed_hash.as_ref() != Some(&hash) {
+                return Err(BcmrError::DestinationChanged(entry.target.display().into()).into());
+            }
+            if options.verify {
+                entry
+                    .source
+                    .confirm_source(None, entry.size, Some(&hash))
+                    .await?;
+            }
             if captured_hash
                 .as_ref()
                 .is_some_and(|expected| expected != &hash)
@@ -213,7 +213,7 @@ async fn copy_file(
             let mut copied = 0;
             while copied < prefix {
                 let data = reader
-                    .read((prefix - copied).min(64 * 1024) as usize)
+                    .read((prefix - copied).min(window as u64) as usize)
                     .await?;
                 if data.is_empty() {
                     bail!("resume destination shortened during prefix seeding");
@@ -223,13 +223,21 @@ async fn copy_file(
                 hasher.update(&data);
             }
             reader.finish().await?;
+            // The composite reader may have had to reopen the destination.
+            // The actual bytes seeded into our stage must match the proof.
+            if confirmed_hash.as_deref() != Some(hasher.finalize().to_hex().as_str()) {
+                return Err(BcmrError::DestinationChanged(entry.target.display().into()).into());
+            }
             progress.inc_skipped(prefix);
         }
         let mut reader = Reader::open(&entry.source, prefix, None).await?;
         let mut copied = prefix;
         loop {
+            // Do not prefetch beyond the expected source length. A final
+            // one-byte probe still detects a growing source.
+            let remaining = (entry.size - copied).max(1).min(window as u64) as usize;
             let data = reader
-                .read(crate::core::bandwidth::chunk_size().min(64 * 1024))
+                .read(crate::core::bandwidth::chunk_size().min(remaining))
                 .await?;
             if data.is_empty() {
                 break;
@@ -238,20 +246,18 @@ async fn copy_file(
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| anyhow::anyhow!("transfer byte count overflow"))?;
             if copied > entry.size {
-                bail!("source '{}' grew during transfer", entry.source.display());
+                return Err(BcmrError::SourceChanged(entry.source.display().into()).into());
             }
             crate::core::bandwidth::acquire(data.len()).await;
             writer.write(&data).await?;
             hasher.update(&data);
             progress.inc_current(data.len() as u64);
         }
-        reader.finish().await?;
+        let snapshot = reader.finish().await?;
         if copied != entry.size {
-            bail!(
-                "source '{}' shortened during transfer",
-                entry.source.display()
-            );
+            return Err(BcmrError::SourceChanged(entry.source.display().into()).into());
         }
+        let verification = options.verify.then(|| progress.verifying());
         let delivered_hash = hasher.finalize().to_hex().to_string();
         if captured_hash
             .as_ref()
@@ -262,26 +268,39 @@ async fn copy_file(
         writer.close_stream().await?;
         writer.prepare().await?;
         let staging = writer.staging();
-        if (options.verify || matches!(staging, Endpoint::Sftp(_)))
-            && writer.staged_hash().await? != delivered_hash
-        {
-            return Err(BcmrError::VerificationError(entry.target.display().into()).into());
-        }
+        // SFTP always verifies both names against this digest in the
+        // guarded publication step. Never hash an unguarded SFTP pathname.
+        let source = entry.source.confirm_source(
+            snapshot.as_ref(),
+            entry.size,
+            options.verify.then_some(delivered_hash.as_str()),
+        );
+        let destination = async {
+            if options.verify
+                && !matches!(staging, Endpoint::Sftp(_))
+                && writer.staged_hash().await? != delivered_hash
+            {
+                return Err(BcmrError::VerificationError(entry.target.display().into()));
+            }
+            Ok(())
+        };
+        let (source, destination) = tokio::join!(source, destination);
+        source?;
+        destination?;
         if let Some(metadata) = entry.metadata {
             if matches!(staging, Endpoint::Ssh(_)) {
                 staging.set_metadata(metadata, false).await?;
             }
         }
-        Ok::<_, anyhow::Error>(delivered_hash)
+        Ok::<_, anyhow::Error>((delivered_hash, verification))
     };
     let result = tokio::select! {
         biased;
-        _=crate::core::interrupt::cancelled()=>Err(interrupted()),
-        _=cancel.cancelled()=>{crate::core::interrupt::request(); Err(interrupted())},
+        _=crate::core::interrupt::cancelled()=>Err(crate::core::interrupt::error().into()),
         result=operation=>result,
     };
-    let delivered_hash = match result {
-        Ok(hash) => hash,
+    let (delivered_hash, _verification) = match result {
+        Ok(verified) => verified,
         Err(error) => {
             let cleanup = writer.abort().await;
             entry.source.disconnect().await;
@@ -292,15 +311,18 @@ async fn copy_file(
             };
         }
     };
-    if let Err(error) = check_cancel(cancel) {
+    if let Err(error) = crate::core::interrupt::check() {
+        let error = anyhow::Error::from(error);
         return match writer.abort().await {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!("stage cleanup also failed: {cleanup}"))),
         };
     }
-    writer.commit(entry.metadata, options.sync).await?;
+    writer
+        .commit(entry.metadata, options.sync, &delivered_hash)
+        .await?;
     remember_delivery(entry, args, move_delivery::Content::File(delivered_hash))?;
-    check_cancel(cancel)?;
+    crate::core::interrupt::check()?;
     Ok(())
 }
 
@@ -309,12 +331,9 @@ pub(super) async fn copy(
     sources: &[PathBuf],
     dest: &Path,
     excludes: &[regex::Regex],
+    selection: Option<&crate::app::move_cleanup::MoveCleanupPlan>,
+    preparing: Option<ProgressRunner>,
 ) -> Result<()> {
-    if args.get_reflink_mode().as_deref() == Some("force")
-        || args.get_sparse_mode().as_deref() == Some("always")
-    {
-        bail!("composite/SFTP streams cannot satisfy forced reflink or sparse strategies; use auto/never or copy local sources separately");
-    }
     if args
         .copy_move_args()
         .is_some_and(|args| !matches!(args.compress, CompressionMode::Auto | CompressionMode::None))
@@ -329,19 +348,50 @@ pub(super) async fn copy(
             "composite/SFTP transfers use SSH; --direct=direct is unavailable for this combination"
         );
     }
-    let entries = plan::build(args, sources, dest, excludes).await?;
+    let entries = plan::build(args, sources, dest, excludes, selection).await?;
+    drop(preparing);
     crate::core::interrupt::check()?;
+    let mut sftp = false;
+    let mut ssh = false;
+    for entry in &entries {
+        for endpoint in [&entry.source, &entry.target] {
+            sftp |= matches!(endpoint, Endpoint::Sftp(_));
+            ssh |= matches!(endpoint, Endpoint::Ssh(_));
+        }
+    }
+    crate::ui::operation::set_backend(match (sftp, ssh) {
+        (true, false) => "sftp",
+        (false, true) => "ssh",
+        _ => "mixed",
+    });
     if args.is_dry_run() {
         for entry in &entries {
-            if !crate::config::is_json_mode() {
+            if crate::config::is_json_mode() {
+                let kind = match entry.kind {
+                    Kind::Directory => "directory",
+                    Kind::File => "file",
+                    Kind::Link => "symlink",
+                };
+                let plan_path = |endpoint: &Endpoint| match endpoint {
+                    Endpoint::Local(path) => path.clone(),
+                    _ => PathBuf::from(endpoint.display()),
+                };
+                crate::ui::json::emit_path_plan(
+                    "copy",
+                    &plan_path(&entry.source),
+                    Some(&plan_path(&entry.target)),
+                    kind,
+                    (entry.kind == Kind::File).then_some(entry.size),
+                )?;
+            } else {
                 crate::ui::display::print_dry_run(
                     crate::ui::display::ActionType::Add,
                     &entry.source.display(),
                     Some(&entry.target.display()),
-                );
+                )?;
             }
         }
-        return super::finish_json_operation("Transferring (dry run)");
+        return Ok(());
     }
     let total = entries
         .iter()
@@ -358,23 +408,32 @@ pub(super) async fn copy(
         crate::config::is_json_mode(),
     )?;
     runner.set_operation_type("Transferring");
-    runner.set_verify_mode(args.is_verify());
+    let count = entries
+        .iter()
+        .filter(|entry| entry.kind != Kind::Directory)
+        .count();
+    runner.set_total_items(count);
+    if entries.iter().any(|entry| entry.kind == Kind::Link) {
+        runner.includes_links();
+    }
+    runner.set_files_found(count as u64);
+    runner
+        .set_verify_mode(args.is_verify() && entries.iter().any(|entry| entry.kind == Kind::File));
     let progress = runner.handle();
-    let cancel = runner.cancellation_handle();
     let result = async {
         for entry in entries.iter().filter(|entry| entry.kind == Kind::Directory) {
-            check_cancel(&cancel)?;
+            crate::core::interrupt::check()?;
             entry.target.ensure_dir(args.is_sync()).await?;
         }
         for entry in entries.iter().filter(|entry| entry.kind != Kind::Directory) {
-            check_cancel(&cancel)?;
+            crate::core::interrupt::check()?;
             progress.set_current_file(&entry.source.display(), entry.size);
             if entry.kind == Kind::Link {
                 copy_link(entry, args).await?;
             } else {
-                copy_file(entry, args, &progress, &cancel).await?;
+                copy_file(entry, args, &progress).await?;
             }
-            check_cancel(&cancel)?;
+            crate::core::interrupt::check()?;
             progress.inc_items_processed();
         }
         for entry in entries
@@ -382,17 +441,20 @@ pub(super) async fn copy(
             .rev()
             .filter(|entry| entry.kind == Kind::Directory)
         {
-            check_cancel(&cancel)?;
+            crate::core::interrupt::check()?;
             if let Some(metadata) = entry.metadata {
                 entry.target.set_metadata(metadata, args.is_sync()).await?;
             }
         }
-        check_cancel(&cancel)?;
+        crate::core::interrupt::check()?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
     match result {
-        Ok(()) => runner.finish_ok(),
+        Ok(()) => {
+            crate::ui::operation::record_directories(entries.len() - count);
+            runner.finish_ok()
+        }
         Err(error) => {
             runner.finish_with_error(&error.to_string());
             Err(error)

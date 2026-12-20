@@ -1,6 +1,6 @@
 //! SFTP v3 over the system OpenSSH subsystem transport.
 //!
-//! This module never sends a remote shell command. It serializes requests,
+//! This module never sends a remote shell command. It bounds payload windows,
 //! bounds every wire packet, and discards a session if an in-flight future is
 //! cancelled: a partially consumed reply must never satisfy another request.
 //!
@@ -19,7 +19,15 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::core::error::BcmrError;
 
+mod pipeline;
 mod wire;
+pub(crate) use pipeline::MAX_WINDOW_LEN;
+
+/// Bound the producer to one window so acknowledgements and progress stay close.
+#[allow(dead_code)] // CLI composite payload producer.
+pub(crate) fn payload_window() -> Result<usize, BcmrError> {
+    Ok(pipeline::configured_requests()? * MAX_IO_LEN)
+}
 
 use wire::{ExpectedReply, Reply};
 
@@ -194,6 +202,8 @@ pub struct SftpClient {
     stderr_task: tokio::task::JoinHandle<()>,
     capabilities: Capabilities,
     next_id: u32,
+    requests: usize,
+    read_requests: usize,
     handles: HashMap<u64, Vec<u8>>,
     poisoned: bool,
 }
@@ -213,6 +223,7 @@ impl SftpClient {
     // Separating subprocess ownership from initialization also permits native
     // protocol tests to launch the actual local OpenSSH sftp-server executable.
     pub(crate) async fn from_child(mut child: Child) -> Result<Self, BcmrError> {
+        let requests = pipeline::configured_requests()?;
         let Some(stdin) = child.stdin.take() else {
             let _ = child.start_kill();
             return Err(BcmrError::InvalidInput(
@@ -258,6 +269,8 @@ impl SftpClient {
             stderr_task,
             capabilities: Capabilities::default(),
             next_id: 1,
+            requests,
+            read_requests: requests,
             handles: HashMap::new(),
             poisoned: false,
         };
@@ -291,7 +304,12 @@ impl SftpClient {
     pub async fn stat(&mut self, path: &str, follow: bool) -> Result<Attrs, BcmrError> {
         let payload = path_payload(path)?;
         let kind = if follow { wire::STAT } else { wire::LSTAT };
-        match self.request(kind, &payload, ExpectedReply::Attrs).await? {
+        let reply = self.request(kind, &payload, ExpectedReply::Attrs).await?;
+        self.decode_attrs(reply)
+    }
+
+    fn decode_attrs(&mut self, reply: Reply) -> Result<Attrs, BcmrError> {
+        match reply {
             Reply::Attrs(attrs) => Ok(attrs),
             Reply::Status(status) => Err(self.status_failure(status)),
             _ => unreachable!("reply decoder enforces the expected packet type"),
@@ -300,7 +318,15 @@ impl SftpClient {
 
     /// Returns raw path bytes so the caller can make an explicit UTF-8 policy.
     pub async fn realpath(&mut self, path: &str) -> Result<Vec<u8>, BcmrError> {
-        let name = self.single_name(wire::REALPATH, path).await?;
+        let payload = path_payload(path)?;
+        let reply = self
+            .request(wire::REALPATH, &payload, ExpectedReply::Names)
+            .await?;
+        self.decode_realpath(reply)
+    }
+
+    fn decode_realpath(&mut self, reply: Reply) -> Result<Vec<u8>, BcmrError> {
+        let name = self.decode_name(reply)?;
         if !name.starts_with(b"/") {
             return Err(self.protocol_error("REALPATH did not return an absolute path"));
         }
@@ -308,12 +334,15 @@ impl SftpClient {
     }
 
     pub async fn readlink(&mut self, path: &str) -> Result<Vec<u8>, BcmrError> {
-        self.single_name(wire::READLINK, path).await
+        let payload = path_payload(path)?;
+        let reply = self
+            .request(wire::READLINK, &payload, ExpectedReply::Names)
+            .await?;
+        self.decode_name(reply)
     }
 
-    async fn single_name(&mut self, kind: u8, path: &str) -> Result<Vec<u8>, BcmrError> {
-        let payload = path_payload(path)?;
-        match self.request(kind, &payload, ExpectedReply::Names).await? {
+    fn decode_name(&mut self, reply: Reply) -> Result<Vec<u8>, BcmrError> {
+        match reply {
             Reply::Names(mut names) if names.len() == 1 => {
                 let name = names.pop().expect("one returned name").0;
                 if name.is_empty() || name.len() > wire::MAX_PATH_LEN || name.contains(&0) {
@@ -754,44 +783,18 @@ impl Drop for RequestGuard<'_> {
 }
 
 fn ssh_args(target: &str) -> Result<Vec<String>, BcmrError> {
-    use std::io::IsTerminal;
-    ssh_args_for(target, std::io::stdin().is_terminal())
+    ssh_args_for(target, crate::core::ssh_options::allow_prompt())
 }
 
 fn ssh_args_for(target: &str, interactive: bool) -> Result<Vec<String>, BcmrError> {
-    if target.is_empty()
-        || target.starts_with('-')
-        || target.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(BcmrError::InvalidInput(
-            "Invalid SFTP SSH destination".into(),
-        ));
-    }
+    crate::core::ssh_options::validate_target(target)?;
     let destination = crate::core::ssh_options::destination_arg(target);
-    if destination.is_empty()
-        || destination.starts_with('-')
-        || destination
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(BcmrError::InvalidInput(
-            "Invalid SFTP SSH destination".into(),
-        ));
-    }
     // Command-line -o values precede configuration and enforce an independent
     // bounded-liveness connection even if ~/.ssh/config requests multiplexing.
-    let mut args = vec![
-        "-o".into(),
-        "ControlMaster=no".into(),
-        "-o".into(),
-        "ControlPath=none".into(),
-        "-o".into(),
-        "ConnectTimeout=10".into(),
-        "-o".into(),
-        "ServerAliveInterval=15".into(),
-        "-o".into(),
-        "ServerAliveCountMax=20".into(),
-    ];
+    use crate::core::transport::ssh::{FRESH_SESSION_ARGS, SSH_LIVENESS_ARGS};
+    let mut args = Vec::from(FRESH_SESSION_ARGS.map(str::to_owned));
+    args.extend(["-o".into(), "ConnectTimeout=10".into()]);
+    args.extend(SSH_LIVENESS_ARGS.map(str::to_owned));
     if !interactive {
         args.extend(["-o".into(), "BatchMode=yes".into()]);
     }

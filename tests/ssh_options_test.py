@@ -42,6 +42,9 @@ import json, os, sys
 args = sys.argv[1:]
 with open(os.environ['SSH_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\n')
+if os.environ.get('MOCK_SSH_CONNECTION_FAILURE'):
+    sys.stderr.write(os.environ['MOCK_SSH_CONNECTION_FAILURE'] + '\n')
+    sys.exit(255)
 while args:
     if args[0] in ('-o', '-p', '-i', '-F', '-J', '-l', '-S'):
         args = args[2:]
@@ -58,6 +61,9 @@ target, *command = args
 if target not in ('fixture', 'user@fixture', '::1', 'user@::1'):
     sys.exit('unexpected SSH destination: ' + target)
 if command[:2] == ['bcmr', 'serve']:
+    if os.environ.get('MOCK_SERVE_FAILURE'):
+        sys.stderr.write(os.environ['MOCK_SERVE_FAILURE'] + '\n')
+        sys.exit(255)
     sys.stderr.write('bcmr: command not found\n')
     sys.exit(127)
 if not command:
@@ -176,13 +182,42 @@ os.execv('/bin/sh', ['sh', '-c', ' '.join(command)])
                          [f"scp://fixture:2258{quote(str(self.remote / '雪 #100%.txt'))}"])
         self.assert_policy(self.calls(), "2258")
 
+    @unittest.skipUnless(hasattr(os, "openpty"), "requires a PTY")
+    def test_ssh_prompts_follow_the_command_mode_even_with_a_tty(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for args, batch in [
+                (["ls", "fixture:."], False),
+                (["ls", "--json", "fixture:."], True),
+                (["--remote-backend=sftp", "ls", "--json", "fixture:."], True),
+                (["__complete-remote", "fixture:pl"], True)]:
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                subprocess.run([BCMR, *args], stdin=slave, cwd=self.root,
+                               env=dict(self.env, MOCK_SSH_CONNECTION_FAILURE="Connection refused"),
+                               capture_output=True, timeout=10)
+                calls = self.calls()
+                self.assertTrue(calls)
+                for call in calls:
+                    self.assertEqual("BatchMode=yes" in call, batch, call)
+
+    def test_doctor_rejects_option_like_host_before_starting_ssh(self):
+        result = self.run_bcmr("doctor", "--json", "--", "-V")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(json.loads(result.stdout)["ok"])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(result.stderr, "")
+
     def test_doctor_and_deploy_share_temporary_policy(self):
         self.run_bcmr(*self.options, "doctor", "fixture", "--json")
         self.assert_policy(self.calls())
+        self.assertTrue(all("ControlPath=none" in args for args in self.calls()))
         self.log.unlink()
         result = self.run_bcmr(*self.options, "deploy", "fixture", "--path", BCMR)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_policy(self.calls())
+        self.assertTrue(all("ControlPath=none" in args for args in self.calls()))
 
     def test_background_worker_replays_connection_flags(self):
         result = self.run_bcmr(*self.options, "copy", "--background", "--json",
@@ -213,6 +248,76 @@ os.execv('/bin/sh', ['sh', '-c', ' '.join(command)])
             paths.append(controls[0])
         if paths[0] != "ControlPath=none":
             self.assertEqual(len(set(paths)), len(paths), paths)
+
+    def test_new_command_never_inherits_the_previous_authenticated_master(self):
+        self.env.pop("BCMR_SSH_NO_MULTIPLEX", None)
+        self.env["TMPDIR"] = "/tmp"
+        observed = []
+        for _ in range(2):
+            self.log.unlink(missing_ok=True)
+            result = self.run_bcmr("ls", "--json", "fixture:.")
+            self.assertEqual(result.returncode, 0, result)
+            paths = [option for call in self.calls() for option in call if option.startswith("ControlPath=")]
+            self.assertTrue(paths)
+            if "ControlPath=none" in paths:
+                self.assertEqual(set(paths), {"ControlPath=none"})
+                continue
+            self.assertEqual(len(set(paths)), 1, paths)
+            observed.append(paths[0])
+        if observed:
+            self.assertEqual(len(set(observed)), 2, observed)
+
+    def test_identity_and_transport_failures_do_not_trigger_subsystem_login(self):
+        for detail, kind in [
+                ("Host key verification failed.", "host_key_verification_failed"),
+                ("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "host_key_verification_failed"),
+                ("Permission denied (publickey).", "authentication_failed"),
+                ("Connection timed out", None)]:
+            with self.subTest(detail=detail):
+                self.log.unlink(missing_ok=True)
+                self.env["MOCK_SSH_CONNECTION_FAILURE"] = detail
+                result = self.run_bcmr("copy", "--json", "fixture:plain.txt", "destination")
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(len(self.calls()), 1, self.calls())
+                summary = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(summary["status"], "error")
+                if kind:
+                    self.assertEqual(summary["error_kind"], kind, summary)
+                self.assertNotIn("fallback_reasons", summary)
+                self.assertFalse((self.root / "destination").exists())
+
+    def test_identity_failure_on_independent_serve_connection_stops_before_fallback(self):
+        for mode, detail, kind in [
+                ("ssh", "Host key verification failed.", "host_key_verification_failed"),
+                ("direct", "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "host_key_verification_failed"),
+                ("ssh", "Permission denied (publickey).", "authentication_failed")]:
+            with self.subTest(mode=mode, detail=detail):
+                self.log.unlink(missing_ok=True)
+                self.env["MOCK_SERVE_FAILURE"] = detail
+                self.env["BCMR_DEBUG_SSH_STDERR"] = "1"
+                dest = self.root / f"stop-{mode}-{kind}"
+                result = self.run_bcmr("copy", "--json", "-P", "1", "--direct=" + mode,
+                                       "fixture:plain.txt", dest)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertEqual(result.stderr, "")
+                self.assertFalse(dest.exists())
+                summary = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(summary["error_kind"], kind, summary)
+                self.assertNotIn("fallback_reasons", summary)
+                calls = self.calls()
+                self.assertEqual(sum("serve" in call for call in calls), 1, calls)
+                self.assertIn("serve", calls[-1])
+
+    def test_check_stops_after_late_key_failure_behind_a_login_banner(self):
+        self.env["MOCK_SERVE_FAILURE"] = "x" * 12000 + "\nHost key verification failed."
+        local = self.root / "local"
+        local.write_bytes((self.remote / 'plain.txt').read_bytes())
+        result = self.run_bcmr("check", "--json", "-V", "fixture:plain.txt", local)
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertEqual(json.loads(result.stdout)["error_kind"], "host_key_verification_failed")
+        self.assertEqual(result.stderr, "")
+        self.assertIn("serve", self.calls()[-1])
 
     def test_legacy_worker_and_config_flags_keep_their_meaning(self):
         config = self.root / "bcmr.toml"

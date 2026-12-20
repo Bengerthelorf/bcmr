@@ -40,6 +40,36 @@ test -x "$work/install/bcmr"
 test "$("$work/install/bcmr" --version)" = "bcmr 9.9.9-test"
 test -z "$(find "$work/install" -name '.bcmr.install.*' -print -quit)"
 
+# A duplicate entry or wrong version must not displace a working binary.
+printf '%s  %s\n' "$hash" "$asset" >>"$work/release/sha256sums.txt"
+for reject in duplicate wrong_version directory; do
+    if [ "$reject" != "duplicate" ]; then
+        printf '%s  %s\n' "$hash" "$asset" >"$work/release/sha256sums.txt"
+    fi
+    if [ "$reject" = "directory" ]; then
+        mv "$work/install/bcmr" "$work/installed"
+        mkdir "$work/install/bcmr"
+        touch "$work/install/bcmr/preserve"
+    fi
+    version=v9.9.9-test
+    if [ "$reject" = "wrong_version" ]; then version=v1.0.0; fi
+    if BCMR_VERSION="$version" NO_COLOR=1 BCMR_ALLOW_FILE_URL=1 \
+        BCMR_DOWNLOAD_BASE="file://$work/release" BCMR_INSTALL_DIR="$work/install" \
+        TMPDIR="$work" bash "$repo_root/install.sh" >"$work/$reject.out" 2>"$work/$reject.err"; then
+        echo "installer accepted $reject" >&2
+        exit 1
+    fi
+    if [ "$reject" = "directory" ]; then
+        test -f "$work/install/bcmr/preserve"
+        test "$(ls -A "$work/install/bcmr")" = "preserve"
+        rm "$work/install/bcmr/preserve"
+        rmdir "$work/install/bcmr"
+        mv "$work/installed" "$work/install/bcmr"
+    fi
+    test "$("$work/install/bcmr" --version)" = "bcmr 9.9.9-test"
+    test -z "$(find "$work/install" -name '.bcmr.install.*' -print -quit)"
+done
+
 rm -f "$work/install/bcmr"
 printf 'tampered\n' >>"$work/release/$asset"
 if NO_COLOR=1 \

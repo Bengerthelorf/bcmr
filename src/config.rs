@@ -1,6 +1,6 @@
-use config::{Config as ConfigLoader, ConfigError, File};
+use config::{Config as ConfigLoader, ConfigError, File, FileFormat};
 use directories::ProjectDirs;
-use once_cell::sync::Lazy;
+use once_cell::sync::{Lazy, OnceCell};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,25 +17,14 @@ pub fn is_json_mode() -> bool {
 }
 
 pub fn mark_json_terminal_emitted() {
-    JSON_TERMINAL_EMITTED.store(true, Ordering::Relaxed);
+    JSON_TERMINAL_EMITTED.store(true, Ordering::Release);
 }
 
 pub fn json_terminal_emitted() -> bool {
-    JSON_TERMINAL_EMITTED.load(Ordering::Relaxed)
+    JSON_TERMINAL_EMITTED.load(Ordering::Acquire)
 }
 
-use parking_lot::Mutex;
-use std::path::PathBuf;
-
-static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-pub fn set_log_file(path: PathBuf) {
-    *LOG_FILE.lock() = Some(path);
-}
-
-pub fn log_file() -> Option<PathBuf> {
-    LOG_FILE.lock().clone()
-}
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -112,6 +101,13 @@ impl Default for CopyConfig {
     }
 }
 
+pub(crate) fn valid_copy_mode(mode: &str) -> bool {
+    matches!(
+        mode.to_ascii_lowercase().as_str(),
+        "auto" | "force" | "disable" | "never"
+    )
+}
+
 fn default_reflink() -> String {
     "auto".to_string()
 }
@@ -162,6 +158,11 @@ pub struct ThemeConfig {
     pub title_color: String,
 }
 
+pub(crate) fn light_terminal_background() -> bool {
+    std::env::var("COLORFGBG")
+        .is_ok_and(|value| matches!(value.rsplit(';').next(), Some("7" | "15" | "231" | "255")))
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct LayoutConfig {
     pub box_style: String,
@@ -169,16 +170,21 @@ pub struct LayoutConfig {
 
 impl Default for Config {
     fn default() -> Self {
+        let (start, end, border, title) = if light_terminal_background() {
+            ("#6042AC", "#8553C7", "#96A0B6", "#6841AE")
+        } else {
+            ("#A78AF5", "#CDBDFF", "#596078", "#BBA6FF")
+        };
         Self {
             progress: ProgressConfig {
                 style: "auto".to_string(),
                 theme: ThemeConfig {
-                    bar_complete_char: "█".to_string(),
-                    bar_incomplete_char: "░".to_string(),
-                    bar_gradient: vec!["#CABBE9".to_string(), "#7E6EAC".to_string()],
+                    bar_complete_char: "━".to_string(),
+                    bar_incomplete_char: "─".to_string(),
+                    bar_gradient: vec![start.to_string(), end.to_string()],
                     text_color: "reset".to_string(),
-                    border_color: "#9E8BCA".to_string(),
-                    title_color: "#9E8BCA".to_string(),
+                    border_color: border.to_string(),
+                    title_color: title.to_string(),
                 },
                 layout: LayoutConfig {
                     box_style: "rounded".to_string(),
@@ -195,9 +201,88 @@ impl Default for Config {
     }
 }
 
+static EXPLICIT_CONFIG: OnceCell<(PathBuf, ConfigLoader)> = OnceCell::new();
+
+pub(crate) fn select_explicit_config(path: &str) -> Result<(), String> {
+    let file = Path::new(path);
+    if matches!(file.try_exists(), Ok(false)) {
+        return Err(format!("--config file not found: {path}"));
+    }
+    let layer = load_layer(file).map_err(|error| format!("--config is not valid: {error}"))?;
+    EXPLICIT_CONFIG
+        .set((file.to_owned(), layer))
+        .map_err(|_| "--config cannot be supplied more than once".to_string())
+}
+
+fn load_layer(path: &Path) -> Result<ConfigLoader, ConfigError> {
+    use std::io::Read;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let invalid = |message: &str| ConfigError::Message(format!("{}: {message}", path.display()));
+    let format = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("yaml" | "yml") => FileFormat::Yaml,
+        Some("toml") => FileFormat::Toml,
+        _ => {
+            return Err(invalid(
+                "expected a .toml, .yaml or .yml configuration file",
+            ))
+        }
+    };
+    let read_error = |error: std::io::Error| invalid(&error.to_string());
+    if !path.metadata().map_err(read_error)?.is_file() {
+        return Err(invalid("configuration must be a regular file"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(invalid("configuration must be a regular file"));
+    }
+    let mut text = String::new();
+    if metadata.len() > LIMIT
+        || file
+            .take(LIMIT + 1)
+            .read_to_string(&mut text)
+            .map_err(read_error)? as u64
+            > LIMIT
+    {
+        return Err(invalid("configuration exceeds 4 MiB"));
+    }
+    let contents = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    ConfigLoader::builder()
+        .add_source(File::from_str(contents, format))
+        .build()
+        .map_err(|error| {
+            let message = error.to_string();
+            let location = |key: &str| {
+                message
+                    .split_once(key)
+                    .and_then(|(_, rest)| rest.split(|ch: char| !ch.is_ascii_digit()).next())
+                    .and_then(|digits| digits.parse::<usize>().ok())
+            };
+            match (location("line "), location("column ")) {
+                (Some(line), Some(column)) => invalid(&format!(
+                    "configuration syntax error at line {line}, column {column}"
+                )),
+                (Some(line), _) => invalid(&format!("configuration syntax error at line {line}")),
+                _ => invalid("configuration syntax error"),
+            }
+        })
+}
+
 pub static CONFIG: Lazy<Config> = Lazy::new(|| {
     Config::new().unwrap_or_else(|e| {
-        eprintln!("bcmr: failed to parse configuration: {e}");
+        if is_json_mode() {
+            let _ = crate::ui::json::emit_terminal_error(
+                "bcmr", &format!("failed to parse configuration: {e}"), "invalid_input");
+            std::process::exit(2);
+        }
+        eprintln!("bcmr: failed to parse configuration: {}", crate::ui::utils::terminal_text(&e.to_string()));
         eprintln!("bcmr: run `bcmr doctor` to inspect active configuration files, or select one with --config <PATH>");
         std::process::exit(2);
     })
@@ -261,14 +346,16 @@ pub fn config_sources() -> Vec<PathBuf> {
     for dir in config_dirs {
         for filename in ["config.toml", "config.yaml"] {
             let path = dir.join(filename);
-            if path.exists() {
+            if path.try_exists().unwrap_or(true) {
                 sources.push(path);
             }
         }
     }
-    if let Ok(override_path) = std::env::var("BCMR_CONFIG") {
+    if let Some((path, _)) = EXPLICIT_CONFIG.get() {
+        sources.push(path.clone());
+    } else if let Some(override_path) = std::env::var_os("BCMR_CONFIG") {
         let path = PathBuf::from(override_path);
-        if path.exists() {
+        if path.try_exists().unwrap_or(true) {
             sources.push(path);
         }
     }
@@ -343,7 +430,11 @@ impl Config {
             .unwrap();
 
         for path in sources {
-            s = s.add_source(File::from(path.clone()));
+            let layer = match EXPLICIT_CONFIG.get() {
+                Some((selected, layer)) if selected == path => layer.clone(),
+                _ => load_layer(path)?,
+            };
+            s = s.add_source(layer);
         }
 
         let config: Self = s.build()?.try_deserialize()?;
@@ -359,6 +450,31 @@ impl Config {
             return Err(ConfigError::Message(format!(
                 "progress.style must be one of auto, tui, inline, plain, or off (got {:?})",
                 self.progress.style
+            )));
+        }
+        for (key, mode) in [
+            ("copy.reflink", &self.copy.reflink),
+            ("copy.sparse", &self.copy.sparse),
+        ] {
+            if !valid_copy_mode(mode) {
+                return Err(ConfigError::Message(format!(
+                    "{key} must be one of auto, force, disable, or never (got {mode:?})"
+                )));
+            }
+        }
+        if !matches!(
+            self.scp.compression.to_ascii_lowercase().as_str(),
+            "auto" | "force" | "off" | "never"
+        ) {
+            return Err(ConfigError::Message(format!(
+                "scp.compression must be one of auto, force, off, or never (got {:?})",
+                self.scp.compression
+            )));
+        }
+        if self.scp.parallel_transfers > crate::core::MAX_PARALLELISM {
+            return Err(ConfigError::Message(format!(
+                "scp.parallel_transfers cannot exceed {}",
+                crate::core::MAX_PARALLELISM
             )));
         }
         if self.scp.parallel_transfers == 0 {

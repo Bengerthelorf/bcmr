@@ -9,7 +9,7 @@
 //! supplies the inode's new ctime. An in-place edit with restored mtime during
 //! that bounded rename/unlink-to-restat interval can be indistinguishable from
 //! our ctime change; the next leaf again requires the full fingerprint.
-use super::ssh_cmd::{shell_escape, ssh_command, ssh_error_message};
+use super::ssh_cmd::{command_error_message, shell_escape, ssh_command};
 use super::{inventory_remote, RemotePath};
 use crate::core::error::BcmrError;
 use std::collections::{HashMap, HashSet};
@@ -103,6 +103,7 @@ impl Snapshot {
 
 pub struct RemoteCleanupPlan {
     entries: Vec<Snapshot>,
+    pub trees: super::tree::CapturedTrees,
 }
 
 impl RemoteCleanupPlan {
@@ -113,6 +114,7 @@ impl RemoteCleanupPlan {
         crate::core::interrupt::check()?;
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
+        let mut trees = super::tree::CapturedTrees::default();
         for source in sources {
             crate::core::interrupt::check()?;
             let mut source = source.clone();
@@ -132,7 +134,8 @@ impl RemoteCleanupPlan {
                     source
                 )));
             }
-            for entry in inventory_remote(&source, true, excludes).await? {
+            let inventory = inventory_remote(&source, true, excludes).await?;
+            for entry in &inventory {
                 let remote = if entry.path.is_empty() {
                     source.clone()
                 } else {
@@ -142,9 +145,11 @@ impl RemoteCleanupPlan {
                     selected.push(remote);
                 }
             }
+            trees.insert(&source, inventory);
         }
         Ok(Self {
             entries: snapshots(&selected, "bcmr-cleanup-capture").await?,
+            trees,
         })
     }
 
@@ -291,14 +296,13 @@ async fn snapshots(sources: &[RemotePath], label: &str) -> Result<Vec<Snapshot>,
             .iter()
             .map(|source| source.path.as_str())
             .collect::<Vec<_>>();
-        let output = ssh_command(&target)
-            .kill_on_drop(true)
-            .arg(shell_command(&script, label, &arguments))
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await?;
+        let output = super::ssh_cmd::capture_metadata(
+            ssh_command(&target).arg(shell_command(&script, label, &arguments)),
+        )
+        .await?;
         if !output.status.success() {
-            return Err(BcmrError::InvalidInput(ssh_error_message(
+            return Err(BcmrError::InvalidInput(command_error_message(
+                output.status,
                 &String::from_utf8_lossy(&output.stderr),
                 &format!("Cannot validate captured move sources on '{target}'"),
             )));
@@ -642,16 +646,20 @@ async fn remove_directory(entry: &Snapshot) -> Result<(), BcmrError> {
     let (parent, name) = entry.parent_and_name();
     let script = format!("{STAT_FUNCTIONS}\n{REMOVE_DIRECTORY}");
     let arguments = [parent, name, &entry.parent_identity, entry.comparison()];
-    let output = ssh_command(&entry.source.ssh_target())
-        .arg(shell_command(&script, "bcmr-cleanup-directory", &arguments))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
+    let output = super::ssh_cmd::capture_metadata(
+        ssh_command(&entry.source.ssh_target()).arg(shell_command(
+            &script,
+            "bcmr-cleanup-directory",
+            &arguments,
+        )),
+    )
+    .await?;
     if output.status.success() && matches!(output.stdout.as_slice(), b"removed\0" | b"preserved\0")
     {
         return Ok(());
     }
-    Err(BcmrError::InvalidInput(ssh_error_message(
+    Err(BcmrError::InvalidInput(command_error_message(
+        output.status,
         &String::from_utf8_lossy(&output.stderr),
         &format!("Cannot remove captured empty directory '{}'", entry.source),
     )))

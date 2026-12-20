@@ -22,54 +22,65 @@ use std::io::IsTerminal;
 use std::sync::mpsc;
 
 fn maybe_detach(cli: &cli::Cli) -> Result<bool> {
-    let is_operation = matches!(
-        cli.command,
-        Commands::Copy { .. } | Commands::Move { .. } | Commands::Remove { .. }
-    );
-
-    if let Some(ref job_id) = cli._bg {
-        let log_path = commands::jobs::log_path(job_id)?;
-        config::set_log_file(log_path);
+    if cli._bg.is_some() {
         return Ok(false);
     }
 
     if !cli.background {
         return Ok(false);
     }
-    if !is_operation {
-        anyhow::bail!("--background is only valid with copy, move, or remove");
-    }
+    let operation = match cli.command {
+        Commands::Copy { .. } => "copy",
+        Commands::Move { .. } => "move",
+        Commands::Remove { .. } => "remove",
+        _ => anyhow::bail!(crate::core::error::BcmrError::InvalidInput(
+            "--background is only valid with copy, move, or remove".into()
+        )),
+    };
     validate_noninteractive_confirmation(cli)?;
 
-    commands::jobs::ensure_jobs_dir()?;
-    let job_id = commands::jobs::new_job_id();
-    let log_path = commands::jobs::log_path(&job_id)?;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
     let exe = std::env::current_exe()?;
-    let original_args: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = vec!["--_bg".to_string(), job_id.clone()];
-    args.extend(original_args);
+    let job_id = commands::jobs::new_job_id();
+    let (log_path, mut log) = commands::jobs::create_log(&job_id)?;
 
-    let child = std::process::Command::new(exe)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-
+    // The worker inherits the open log. Gate execution on the header write so a
+    // fast child cannot overtake it or start destructive work without a log.
+    let mut command = Command::new(exe);
+    command
+        .arg("--_bg")
+        .arg(&job_id)
+        .args(std::env::args_os().skip(1))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
     let job_info = commands::jobs::JobInfo {
         r#type: "submitted",
-        job_id: job_id.clone(),
+        command: operation,
+        schema_version: ui::json::SCHEMA_VERSION,
+        job_id,
         pid: child.id(),
-        log: log_path.to_string_lossy().to_string(),
+        log: log_path.to_string_lossy().into_owned(),
     };
-    let mut f = std::fs::File::create(&log_path)?;
-    serde_json::to_writer(&mut f, &job_info)?;
-    use std::io::Write;
-    f.write_all(b"\n")?;
+    let header = ui::json::encode_line(&job_info)?;
+    writeln!(log, "{header}")?;
+    log.flush()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("cannot start background job"))?
+        .write_all(b"1")?;
 
     if cli.json {
-        println!("{}", serde_json::to_string(&job_info)?);
+        writeln!(std::io::stdout().lock(), "{header}")?;
     } else {
         println!(
             "Started background job {} (pid {}). Follow with `bcmr status {} --watch`.",
@@ -128,26 +139,65 @@ Configuration: legacy ~/.config/bcmr/config.{toml,yaml} + platform config direct
 Run `bcmr doctor` to inspect configuration layers.
 ";
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    if std::env::args_os().len() == 1 {
+        print!("{}", NO_ARGS_HINT);
+        return std::process::ExitCode::SUCCESS;
+    }
+    let cli = cli::parse_args();
+    if let Some(ref path) = cli.config {
+        std::env::set_var("BCMR_CONFIG", path);
+    }
+    let stdio_server = matches!(cli.command, Commands::Serve { listen: None, .. });
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return finish(Err(error.into())),
+    };
+    let result = runtime.block_on(run(cli));
+    if stdio_server && result.as_ref().is_err_and(interrupted_error) {
+        runtime.shutdown_timeout(std::time::Duration::from_millis(750));
+    }
+    finish(result)
+}
+
+fn finish(result: Result<()>) -> std::process::ExitCode {
+    let reported = match ui::operation::finish_operation(result.as_ref().err()) {
+        Ok(reported) => reported,
+        Err(write_error) => {
+            eprintln!("bcmr: failed to emit command result: {write_error}");
+            if let Err(error) = &result {
+                eprintln!("Error: {}", ui::utils::terminal_text(&format!("{error:#}")));
+            }
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) if is_json_mode() => {
             if !config::json_terminal_emitted() {
                 if let Err(write_error) = ui::json::emit_terminal_error(
                     "bcmr",
                     &format!("{error:#}"),
-                    config::log_file().as_ref(),
+                    &output::error_kind_from(&error),
                 ) {
                     eprintln!("bcmr: failed to emit JSON error: {write_error}");
                 }
             }
-            std::process::ExitCode::from(if interrupted_error(&error) { 130 } else { 2 })
+            std::process::ExitCode::from(if interrupted_error(&error) {
+                core::interrupt::exit_code()
+            } else {
+                2
+            })
         }
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            if !reported {
+                eprintln!("Error: {}", ui::utils::terminal_text(&format!("{error:#}")));
+            }
             if interrupted_error(&error) {
-                std::process::ExitCode::from(130)
+                std::process::ExitCode::from(core::interrupt::exit_code())
             } else {
                 std::process::ExitCode::FAILURE
             }
@@ -156,26 +206,26 @@ async fn main() -> std::process::ExitCode {
 }
 
 fn interrupted_error(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<core::error::BcmrError>(),Some(core::error::BcmrError::Io(error)) if error.kind()==std::io::ErrorKind::Interrupted)
+    matches!(
+        error.downcast_ref::<core::error::BcmrError>(),
+        Some(core::error::BcmrError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
+    )
 }
 
-async fn run() -> Result<()> {
-    if std::env::args().len() == 1 {
-        print!("{}", NO_ARGS_HINT);
-        return Ok(());
+async fn run(mut cli: cli::Cli) -> Result<()> {
+    if cli._bg.is_some() {
+        use std::io::Read;
+        let mut start = [0u8];
+        if !cli.background || std::io::stdin().read_exact(&mut start).is_err() || start != *b"1" {
+            anyhow::bail!("background job submission was not completed");
+        }
     }
-
-    let mut cli = cli::parse_args();
     core::ssh_options::configure(core::ssh_options::SshOptions {
         port: cli.ssh_port,
         identities: cli.ssh_identity.clone(),
         config: cli.ssh_config.clone(),
         jump: cli.ssh_jump.clone(),
     });
-
-    if let Some(ref path) = cli.config {
-        std::env::set_var("BCMR_CONFIG", path);
-    }
 
     core::remote::backend::configure(&cli.remote_backend);
     core::bandwidth::configure(
@@ -184,8 +234,34 @@ async fn run() -> Result<()> {
             .and_then(|args| args.bandwidth_limit),
     );
     set_json_mode(cli.json || cli._bg.is_some());
+    core::ssh_options::set_batch_only(
+        is_json_mode() || cli.background || matches!(cli.command, Commands::CompleteRemote { .. }),
+    );
+    if is_json_mode()
+        && matches!(
+            cli.command,
+            Commands::Serve { .. }
+                | Commands::Init { .. }
+                | Commands::CompleteRemote { .. }
+                | Commands::Completions { .. }
+        )
+    {
+        anyhow::bail!(crate::core::error::BcmrError::InvalidInput(
+            "--json cannot be combined with shell code, completion or protocol output".into()
+        ));
+    }
+    if !cli.background || cli._bg.is_some() {
+        ui::operation::begin_operation(&cli.command);
+    }
 
-    let _interrupt_guard = if matches!(cli.command, Commands::Copy { .. } | Commands::Move { .. }) {
+    let _interrupt_guard = if matches!(
+        cli.command,
+        Commands::Copy { .. }
+            | Commands::Move { .. }
+            | Commands::Remove { .. }
+            | Commands::Status { watch: true, .. }
+            | Commands::Serve { .. }
+    ) {
         Some(core::interrupt::install().await?)
     } else {
         None
@@ -196,6 +272,7 @@ async fn run() -> Result<()> {
     expand_path_bookmarks(&mut cli.command)?;
     validate_explicit_endpoints(&cli.command)?;
 
+    app::commands::validate_transfer_modes(&cli.command)?;
     if maybe_detach(&cli)? {
         return Ok(());
     }
@@ -214,14 +291,17 @@ async fn run() -> Result<()> {
             core::interrupt::check()?;
         }
         Commands::Move { .. } => handle_move_command(&cli.command).await?,
-        Commands::Remove { .. } => handle_remove_command(&cli.command).await?,
+        Commands::Remove { .. } => {
+            handle_remove_command(&cli.command).await?;
+            core::interrupt::check()?;
+        }
         Commands::Check { .. } => {
             let result = handle_check_command(&cli.command).await;
             match result {
                 Ok(r) => {
                     if is_json_mode() {
                         let out = output::CommandOutput::Check(r);
-                        println!("{}", out.to_json());
+                        ui::json::write_line(&out)?;
                         let code = out.exit_code();
                         if code != 0 {
                             std::process::exit(code);
@@ -237,7 +317,7 @@ async fn run() -> Result<()> {
                 Err(e) => {
                     if is_json_mode() {
                         let out = output::error_output("check", &e);
-                        println!("{}", out.to_json());
+                        ui::json::write_line(&out)?;
                         std::process::exit(2);
                     } else {
                         return Err(e);
@@ -251,14 +331,16 @@ async fn run() -> Result<()> {
             all,
             gc,
             watch,
+            ..
         } => {
             if *watch {
                 let id = job_id
                     .as_deref()
                     .expect("clap requires job_id with --watch");
-                app::status::watch_job(id).await?;
+                let mode = commands::remote_copy::progress_mode(&cli.command);
+                app::status::watch_job(id, mode).await?;
             } else {
-                handle_status_command(job_id, *rm, *all, *gc);
+                handle_status_command(job_id, *rm, *all, *gc)?;
             }
         }
         Commands::Init { .. } => handle_init_command(&cli.command)?,
@@ -483,12 +565,9 @@ fn show_update_hint(update_rx: Option<mpsc::Receiver<Option<String>>>) {
 mod future_stack_tests {
     #[test]
     fn command_dispatch_future_stays_within_stack_budget() {
-        fn future_size<F>(_: impl FnOnce() -> F) -> usize {
-            std::mem::size_of::<F>()
+        fn future_size<Future>(_: impl FnOnce(super::cli::Cli) -> Future) -> usize {
+            std::mem::size_of::<Future>()
         }
-        // All command branches contribute to this future, even `check` and
-        // `--help`. Keep room for debug-build construction/polling on Windows'
-        // default 1 MiB main stack without increasing the platform stack limit.
         let bytes = future_size(super::run);
         assert!(
             bytes <= 128 * 1024,

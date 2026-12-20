@@ -38,9 +38,17 @@ pub async fn check_resume_state(
     };
 
     if existing_size == source_size {
-        let ex_hash = existing_full_hash().await?;
-        let src_hash = source_full_hash().await?;
-        if ex_hash == src_hash {
+        let (ex_hash, src_hash) = tokio::join!(existing_full_hash(), source_full_hash());
+        if ex_hash? == src_hash? {
+            // Equal content does not prove equal attributes. Seed a private
+            // stage and apply -p there, including for a zero-length source.
+            if opts.preserve || opts.sync {
+                return Ok(ResumeDecision {
+                    skip_bytes: source_size,
+                    use_append_mode: source_size > 0,
+                    skip_entirely: false,
+                });
+            }
             return Ok(ResumeDecision {
                 skip_bytes: 0,
                 use_append_mode: false,
@@ -54,9 +62,9 @@ pub async fn check_resume_state(
         }
         return Ok(no_resume);
     } else if existing_size < source_size {
-        let ex_hash = existing_full_hash().await?;
-        let partial = source_partial_hash(existing_size).await?;
-        if ex_hash == partial {
+        let (ex_hash, partial) =
+            tokio::join!(existing_full_hash(), source_partial_hash(existing_size));
+        if ex_hash? == partial? {
             return Ok(ResumeDecision {
                 skip_bytes: existing_size,
                 use_append_mode: true,

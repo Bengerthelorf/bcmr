@@ -1,199 +1,259 @@
+use crate::ui::operation::{record_phase, Operation, OPERATION};
 use crate::ui::progress::ProgressRenderer;
 use crate::ui::state::ProgressData;
-
 use serde::Serialize;
-use std::fs;
-use std::io::{self, BufWriter, Write};
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use serde_json::json;
+use std::io::{self, Write};
+use std::path::Path;
 use std::time::Instant;
 
-struct PendingMoveResult {
-    started: Instant,
-    line: Option<serde_json::Value>,
-}
-static MOVE_RESULT: OnceLock<Mutex<Option<PendingMoveResult>>> = OnceLock::new();
+pub const SCHEMA_VERSION: u8 = 1;
 
-/// Copy completion is not move completion: source cleanup can still fail.
-pub(crate) struct MoveResultGuard {
-    active: bool,
-}
-pub(crate) fn defer_move_result() -> MoveResultGuard {
-    let active = crate::config::is_json_mode();
-    if active {
-        *MOVE_RESULT
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(PendingMoveResult {
-            started: Instant::now(),
-            line: None,
-        });
+/// A replacement character is a display hint, never a filesystem key.
+pub(crate) fn path_bytes_hex(path: &Path) -> Option<String> {
+    if path.to_str().is_some() {
+        return None;
     }
-    MoveResultGuard { active }
+    use std::fmt::Write;
+    let raw = path.as_os_str().as_encoded_bytes();
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        write!(&mut hex, "{byte:02x}").expect("writing to a string");
+    }
+    Some(hex)
 }
 
-fn defer_result(value: &impl Serialize) -> io::Result<bool> {
-    let mut pending = MOVE_RESULT
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let Some(pending) = pending.as_mut() else {
-        return Ok(false);
+pub fn emit_path_plan(
+    action: &str,
+    path: &Path,
+    dest: Option<&Path>,
+    kind: &str,
+    size: Option<u64>,
+) -> io::Result<()> {
+    let mut line = json!({"schema_version": SCHEMA_VERSION, "type": "plan", "action": action, "path": path.to_string_lossy(), "kind": kind});
+    if let Some(raw) = path_bytes_hex(path) {
+        line["path_bytes_hex"] = raw.into();
+    }
+    if let Some(dest) = dest {
+        line["destination"] = dest.to_string_lossy().into();
+        if let Some(raw) = path_bytes_hex(dest) {
+            line["destination_bytes_hex"] = raw.into();
+        }
+    }
+    let mut state = OPERATION.lock();
+    let Some(op) = state.as_mut() else {
+        return Ok(());
     };
-    let mut line = serde_json::to_value(value).map_err(io::Error::other)?;
-    if let Some(previous) = pending.line.take() {
-        for field in ["bytes_total", "bytes_skipped", "reflink_count"] {
-            let total = previous
-                .get(field)
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0)
-                .saturating_add(line.get(field).and_then(|n| n.as_u64()).unwrap_or(0));
-            if total > 0 || field == "bytes_total" {
-                line[field] = total.into();
-            }
-        }
-        line["verified"] = (previous["verified"].as_bool().unwrap_or(false)
-            && line["verified"].as_bool().unwrap_or(false))
-        .into();
+    op.planned += 1;
+    if let Some(size) = size {
+        line["file_size"] = size.into();
+        op.planned_bytes = op
+            .planned_bytes
+            .checked_add(size)
+            .ok_or_else(|| io::Error::other("selected plan size exceeds u64"))?;
     }
-    pending.line = Some(line);
-    Ok(true)
+    line["command"] = op.command.into();
+    if let Some(index) = op.target_index {
+        line["target_index"] = index.into();
+    }
+    write_line(&line)
 }
 
-impl MoveResultGuard {
-    pub(crate) fn finish_success(mut self) -> io::Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        self.active = false;
-        let pending = MOVE_RESULT
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        let mut line=pending.line.unwrap_or_else(||serde_json::json!({"type":"result","status":"success","operation":"Moving","bytes_total":0,"verified":false}));
-        line["status"] = "success".into();
-        line["operation"] = "Moving".into();
-        let duration = pending.started.elapsed().as_secs_f64();
-        line["duration_secs"] = duration.into();
-        if duration > 0.0 {
-            let delivered = line["bytes_total"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_sub(line["bytes_skipped"].as_u64().unwrap_or(0));
-            line["avg_speed_bps"] = ((delivered as f64 / duration) as u64).into();
-        }
-        let mut writer = match crate::config::log_file() {
-            Some(path) => JsonWriter::File(BufWriter::new(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?,
-            )),
-            None => JsonWriter::Stdout,
-        };
-        writer.write_line_strict(&line)?;
-        crate::config::mark_json_terminal_emitted();
-        Ok(())
+pub fn emit_target(
+    index: usize,
+    dest: &std::path::Path,
+    error: Option<&anyhow::Error>,
+) -> io::Result<()> {
+    let mut state = OPERATION.lock();
+    let Some(op) = state.as_mut() else {
+        return Ok(());
+    };
+    let mut line = json!({
+        "schema_version": SCHEMA_VERSION, "type":"target", "command":op.command,
+        "index":index, "targets_total":op.targets_total, "destination":dest.to_string_lossy(),
+        "status": if error.is_some() { "error" } else { "success" },
+    });
+    op.target_index = None;
+    if let Some(raw) = path_bytes_hex(dest) {
+        line["destination_bytes_hex"] = raw.into();
     }
+    if let Some(backend) = op.target_backend.take() {
+        line["backend"] = backend.into();
+    }
+    if let Some(error) = error {
+        let kind = crate::output::error_kind_from(error);
+        line["error"] = format!("{error:#}").into();
+        line["error_kind"] = kind.clone().into();
+        op.first_failure.get_or_insert(kind);
+        op.targets_failed += 1;
+    }
+    write_line(&line)
 }
-impl Drop for MoveResultGuard {
-    fn drop(&mut self) {
-        if self.active {
-            MOVE_RESULT
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take();
+
+pub(super) fn write_result(op: Operation, error: Option<&anyhow::Error>) -> io::Result<()> {
+    let duration = op.started.elapsed().as_secs_f64();
+    let bytes = if op.dry_run { 0 } else { op.bytes };
+    let transferred = if op.dry_run { 0 } else { op.transferred };
+    let mut line = json!({
+        "schema_version":SCHEMA_VERSION, "type":"result", "command":op.command,
+        "operation":op.label, "status":if error.is_some() { "error" } else { "success" },
+        "dry_run":op.dry_run, "bytes_total":bytes, "bytes_done":bytes, "bytes_transferred":transferred,
+        "duration_secs":duration, "verification_requested":op.verify_requested,
+    });
+    if op.dry_run || op.planned_bytes > bytes {
+        line["bytes_planned"] = op.planned_bytes.into();
+    }
+    if op.renamed > 0 {
+        line["bytes_renamed"] = op.renamed.into();
+    }
+    if let Some(state) = error.and_then(|_| op.file_state()) {
+        line["file_state"] = json!(state);
+    }
+    if !op.fallback_reasons.is_empty() {
+        line["fallback_reasons"] = op.fallback_reasons.into();
+    }
+    if let Some(backend) = op.backend {
+        line["backend"] = backend.into();
+    }
+    if let Some(error) = error {
+        line["error"] = format!("{error:#}").into();
+        // Fan-out failures use the first target's classification for a
+        // generic aggregate error. An interrupt ends the command itself,
+        // even if a previous destination already reported a separate error.
+        let kind = crate::output::error_kind_from(error);
+        line["error_kind"] = op
+            .first_failure
+            .filter(|_| kind != "cancelled")
+            .unwrap_or(kind)
+            .into();
+    } else {
+        line["avg_speed_bps"] = if duration > 0.0 {
+            (transferred as f64 / duration) as u64
+        } else {
+            0
+        }
+        .into();
+        if op.verify_requested && op.verified && op.phases > 0 && !op.dry_run {
+            line["verified"] = true.into();
         }
     }
+    if op.skipped != 0 {
+        line["bytes_skipped"] = op.skipped.into();
+    }
+    if op.directories_prepared != 0 {
+        line["directories_prepared"] = op.directories_prepared.into();
+    }
+    if op.reflinks != 0 {
+        line["reflink_count"] = op.reflinks.into();
+        line["bytes_reflinked"] = op.reflink_bytes.into();
+    }
+    if op.dry_run {
+        line["items_planned"] = op.planned.into();
+    } else if let Some(total) = op.items_total {
+        line["items_done"] = op.items_done.into();
+        line["items_total"] = total.into();
+    }
+    if op.remote_operands != 0 {
+        line["remote_operands"] = op.remote_operands.into();
+        line["bytes_complete"] = false.into();
+    }
+    if op.targets_total > 0 {
+        line["targets_total"] = op.targets_total.into();
+        line["targets_failed"] = op.targets_failed.into();
+        line["targets_attempted"] = op.targets_attempted.into();
+    }
+    write_line(&line)
 }
 
 pub struct JsonProgress {
     data: ProgressData,
     last_emit: Option<Instant>,
     finished: bool,
-    writer: JsonWriter,
+    last_snapshot: Option<Snapshot>,
 }
 
-enum JsonWriter {
-    Stdout,
-    File(BufWriter<fs::File>),
+#[derive(PartialEq, Eq)]
+struct Snapshot {
+    current_bytes: u64,
+    total_bytes: u64,
+    items: usize,
+    items_total: Option<usize>,
+    scanning: bool,
+    active: usize,
+    verifying: bool,
+    verify_mode: bool,
 }
 
-impl JsonWriter {
-    fn write_line(&mut self, value: &impl Serialize) {
-        match self {
-            JsonWriter::Stdout => {
-                let mut out = io::stdout().lock();
-                let _ = serde_json::to_writer(&mut out, value);
-                let _ = out.write_all(b"\n");
-                let _ = out.flush();
-            }
-            JsonWriter::File(f) => {
-                let _ = serde_json::to_writer(&mut *f, value);
-                let _ = f.write_all(b"\n");
-                let _ = f.flush();
-            }
+/// Keep each object on one line for Unicode-aware log readers as well
+/// as byte-oriented ones. Decoding JSON still recovers the exact string.
+pub(crate) fn encode_line(value: &impl Serialize) -> io::Result<String> {
+    use std::fmt::Write as _;
+    let raw = serde_json::to_string(value).map_err(io::Error::other)?;
+    if raw.as_bytes().iter().all(|&b| b < 0x7f) || !raw.chars().any(super::utils::terminal_control)
+    {
+        return Ok(raw);
+    }
+    let mut escaped = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if super::utils::terminal_control(c) {
+            // All controls handled here belong to the Basic Multilingual Plane.
+            write!(escaped, "\\u{:04x}", c as u32).expect("writing a String cannot fail");
+        } else {
+            escaped.push(c);
         }
     }
-
-    fn write_line_strict(&mut self, value: &impl Serialize) -> io::Result<()> {
-        match self {
-            JsonWriter::Stdout => {
-                let mut out = io::stdout().lock();
-                serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
-                out.write_all(b"\n")?;
-                out.flush()
-            }
-            JsonWriter::File(f) => {
-                serde_json::to_writer(&mut *f, value).map_err(io::Error::other)?;
-                f.write_all(b"\n")?;
-                f.flush()
-            }
-        }
-    }
+    Ok(escaped)
 }
 
-pub fn emit_terminal_error(
-    operation: &str,
-    error: &str,
-    log_file: Option<&PathBuf>,
-) -> io::Result<()> {
-    let mut writer = match log_file {
-        Some(path) => {
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            JsonWriter::File(BufWriter::new(file))
-        }
-        None => JsonWriter::Stdout,
-    };
-    let line = ResultLine {
-        r#type: "result",
-        status: "error",
-        operation,
-        bytes_total: 0,
-        duration_secs: 0.0,
-        avg_speed_bps: None,
-        bytes_skipped: None,
-        reflink_count: None,
-        verified: false,
-        error: Some(error),
-        error_kind: Some(crate::output::kind_from_message(error)),
-    };
-    writer.write_line_strict(&line)?;
+pub(crate) fn write_line(value: &impl Serialize) -> io::Result<()> {
+    let mut line = encode_line(value)?;
+    line.push('\n');
+    let mut out = io::stdout().lock();
+    out.write_all(line.as_bytes())?;
+    out.flush()
+}
+
+pub fn emit_terminal_error(operation: &str, error: &str, kind: &str) -> io::Result<()> {
+    write_line(&json!({
+        "schema_version": SCHEMA_VERSION, "type": "result", "operation":operation, "status":"error",
+        "bytes_total":0, "bytes_done":0, "bytes_transferred":0,
+        "duration_secs":0.0, "error":error, "error_kind":kind,
+    }))?;
     crate::config::mark_json_terminal_emitted();
     Ok(())
+}
+
+const MAX_ACTIVE_FILES: usize = 8;
+
+#[derive(Serialize)]
+struct ActiveFile<'a> {
+    slot: usize,
+    file: &'a str,
+    file_size: u64,
+    file_progress: u64,
+    speed_bps: u64,
+    bytes_skipped: u64,
+    verifying: bool,
 }
 
 #[derive(Serialize)]
 struct ProgressLine<'a> {
     r#type: &'static str,
+    schema_version: u8,
+    phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<bool>,
+    bytes_transferred: u64,
+    files_found: u64,
+    bytes_skipped: u64,
     operation: &'a str,
     bytes_done: u64,
     bytes_total: u64,
@@ -205,31 +265,16 @@ struct ProgressLine<'a> {
     file_size: u64,
     file_progress: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    active_count: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_files: Vec<ActiveFile<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     items_done: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     items_total: Option<usize>,
     scanning: bool,
-}
-
-#[derive(Serialize)]
-struct ResultLine<'a> {
-    r#type: &'static str,
-    status: &'static str,
-    operation: &'a str,
-    bytes_total: u64,
-    duration_secs: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    avg_speed_bps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bytes_skipped: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reflink_count: Option<u64>,
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    verified: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error_kind: Option<&'static str>,
 }
 
 const EMIT_INTERVAL_MS: u128 = 200;
@@ -240,21 +285,21 @@ impl JsonProgress {
             data: ProgressData::new(total_bytes),
             last_emit: None,
             finished: false,
-            writer: JsonWriter::Stdout,
+            last_snapshot: None,
         }
     }
 
-    pub fn with_log_file(total_bytes: u64, path: &PathBuf) -> io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        Ok(Self {
-            data: ProgressData::new(total_bytes),
-            last_emit: None,
-            finished: false,
-            writer: JsonWriter::File(BufWriter::new(file)),
-        })
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            current_bytes: self.data.current_bytes,
+            total_bytes: self.data.total_bytes,
+            items: self.data.items_processed,
+            items_total: self.data.items_total,
+            scanning: self.data.scanning,
+            active: self.data.active_worker_count(),
+            verifying: self.data.is_verifying(),
+            verify_mode: self.data.verify_mode,
+        }
     }
 
     fn emit_progress(&mut self) {
@@ -268,95 +313,93 @@ impl JsonProgress {
 
         let speed_mib = self.data.calculate_speed();
         let speed_bps = (speed_mib * 1024.0 * 1024.0) as u64;
-        let percent = if let Some(total) = self.data.items_total {
-            if total == 0 {
-                100.0
-            } else {
-                self.data.items_processed as f64 / total as f64 * 100.0
-            }
-        } else if self.data.total_bytes > 0 {
-            self.data.current_bytes as f64 / self.data.total_bytes as f64 * 100.0
-        } else {
-            0.0
-        };
-        let eta_secs = self.data.estimate_eta().map(|d| d.as_secs());
+        let percent = self.data.percent();
+        let eta_secs = self
+            .data
+            .estimate_eta()
+            .filter(|_| percent < 100.0)
+            .map(|d| d.as_secs());
 
+        let state = OPERATION.lock();
+        let Some(op) = state.as_ref() else {
+            return;
+        };
+        let snapshot = self.snapshot();
+        let active_files = self
+            .data
+            .workers
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| worker.active)
+            .take(MAX_ACTIVE_FILES)
+            .map(|(slot, worker)| ActiveFile {
+                slot,
+                file: &worker.file_name,
+                file_size: worker.file_size,
+                file_progress: worker.progress,
+                speed_bps: (worker.speed * 1_048_576.0) as u64,
+                bytes_skipped: worker.skipped,
+                verifying: worker.verifying,
+            })
+            .collect();
         let line = ProgressLine {
+            command: Some(op.command),
+            backend: op.target_backend,
+            target_index: op.target_index,
+            targets_total: op.target_index.map(|_| op.targets_total),
+            fallback: op.target_fallback.then_some(true),
+            bytes_transferred: self.data.transferred(),
             r#type: "progress",
+            schema_version: SCHEMA_VERSION,
+            phase: if self.data.scanning {
+                "scanning"
+            } else if self.data.finalizing() || percent >= 100.0 {
+                // A completed data phase still awaits the command result.
+                // Don't regress from finalizing to running on the last tick.
+                "finalizing"
+            } else {
+                "running"
+            },
+            files_found: self.data.files_found,
+            bytes_skipped: self.data.skipped_bytes,
             operation: &self.data.operation_type,
             bytes_done: self.data.current_bytes,
             bytes_total: self.data.total_bytes,
-            percent,
+            percent: percent.clamp(0.0, 100.0),
             speed_bps,
             eta_secs,
             file: &self.data.current_file,
             file_size: self.data.current_file_size,
-            file_progress: self.data.current_file_progress,
+            active_count: (!self.data.workers.is_empty()).then_some(snapshot.active),
+            active_files,
+            verification: if snapshot.verifying {
+                Some("verifying")
+            } else if self.data.verify_mode && op.verify_requested {
+                Some("pending")
+            } else {
+                None
+            },
+            file_progress: self
+                .data
+                .current_file_progress
+                .min(self.data.current_file_size),
             items_done: Some(self.data.items_processed),
             items_total: self.data.items_total,
             scanning: self.data.scanning,
         };
 
-        self.writer.write_line(&line);
+        if write_line(&line).is_ok() {
+            self.last_snapshot = Some(snapshot);
+        }
     }
 }
 
 impl ProgressRenderer for JsonProgress {
-    fn set_total_items(&mut self, total: usize) {
-        self.data.items_total = Some(total);
+    fn data_mut(&mut self) -> Option<&mut ProgressData> {
+        Some(&mut self.data)
     }
-
-    fn inc_items_processed(&mut self) {
-        self.data.items_processed += 1;
-    }
-
-    fn set_current_file(&mut self, file_name: &str, file_size: u64) {
-        self.data.current_file = file_name.to_string();
-        self.data.current_file_size = file_size;
-        self.data.current_file_progress = 0;
-    }
-
-    fn inc_current(&mut self, delta: u64) {
-        self.data.current_bytes += delta;
-        self.data.current_file_progress += delta;
-        self.emit_progress();
-    }
-
-    fn inc_skipped(&mut self, delta: u64) {
-        self.data.inc_skipped(delta);
-    }
-
-    fn set_operation_type(&mut self, operation: &str) {
-        self.data.operation_type = operation.to_string();
-    }
-
-    fn set_total_bytes(&mut self, total: u64) {
-        self.data.total_bytes = total;
-    }
-
-    fn set_scanning(&mut self, scanning: bool) {
-        self.data.scanning = scanning;
-    }
-
-    fn set_files_found(&mut self, count: u64) {
-        self.data.files_found = count;
-    }
-
-    fn set_parallel_mode(&mut self, worker_count: usize) {
-        self.data.init_workers(worker_count);
-    }
-
-    fn update_worker(&mut self, slot: usize, file_name: &str, file_size: u64, progress: u64) {
-        self.data
-            .update_worker(slot, file_name, file_size, progress);
-    }
-
-    fn finish_worker(&mut self, slot: usize) {
-        self.data.finish_worker(slot);
-    }
-
     fn tick(&mut self) {
-        if !self.finished {
+        if !self.finished && !self.data.operation_type.is_empty() {
             self.emit_progress();
         }
     }
@@ -367,67 +410,25 @@ impl ProgressRenderer for JsonProgress {
         }
         // A throttled last tick can precede the final item or byte update.
         // Publish the completed snapshot before the terminal result.
-        self.last_emit = None;
-        self.emit_progress();
-        self.finished = true;
-
-        let elapsed = self.data.elapsed();
-        let avg_bps = self.data.average_bytes_per_sec().map(|b| b as u64);
-
-        let line = ResultLine {
-            r#type: "result",
-            status: "success",
-            operation: &self.data.operation_type,
-            bytes_total: self.data.current_bytes,
-            duration_secs: elapsed.as_secs_f64(),
-            avg_speed_bps: avg_bps,
-            bytes_skipped: (self.data.skipped_bytes > 0).then_some(self.data.skipped_bytes),
-            reflink_count: (self.data.reflink_count > 0).then_some(self.data.reflink_count),
-            verified: self.data.verify_mode,
-            error: None,
-            error_kind: None,
-        };
-
-        if !defer_result(&line)? {
-            self.writer.write_line_strict(&line)?;
-            crate::config::mark_json_terminal_emitted();
-        }
-        Ok(())
-    }
-
-    fn finish_err(&mut self, msg: &str) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
+        if self.last_snapshot != Some(self.snapshot()) {
+            self.last_emit = None;
+            self.emit_progress();
         }
         self.finished = true;
 
-        let elapsed = self.data.elapsed();
-        let line = ResultLine {
-            r#type: "result",
-            status: "error",
-            operation: &self.data.operation_type,
-            bytes_total: self.data.current_bytes,
-            duration_secs: elapsed.as_secs_f64(),
-            avg_speed_bps: None,
-            bytes_skipped: (self.data.skipped_bytes > 0).then_some(self.data.skipped_bytes),
-            reflink_count: (self.data.reflink_count > 0).then_some(self.data.reflink_count),
-            verified: self.data.verify_mode,
-            error: Some(msg),
-            error_kind: Some(crate::output::kind_from_message(msg)),
-        };
-
-        if !defer_result(&line)? {
-            self.writer.write_line_strict(&line)?;
-            crate::config::mark_json_terminal_emitted();
-        }
+        record_phase(&self.data);
         Ok(())
     }
 
-    fn set_verify_mode(&mut self, on: bool) {
-        self.data.verify_mode = on;
+    fn finish_err(&mut self, _msg: &str) -> io::Result<()> {
+        self.abandon();
+        Ok(())
     }
 
-    fn inc_reflink(&mut self) {
-        self.data.reflink_count += 1;
+    fn abandon(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            record_phase(&self.data);
+        }
     }
 }

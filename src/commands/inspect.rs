@@ -4,7 +4,8 @@ use crate::core::remote::{
     parse_remote_path, remote_file_hash, remote_list_shallow, remote_stat, remote_total_size,
     RemotePath,
 };
-use crate::ui::utils::format_bytes;
+use crate::ui::json::SCHEMA_VERSION;
+use crate::ui::utils::{format_bytes, terminal_text};
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::path::Path;
@@ -28,15 +29,16 @@ pub async fn ls(path: &Path) -> Result<()> {
     let info = remote_stat(&rp).await.map_err(into_anyhow)?;
     if !info.is_dir {
         if is_json_mode() {
-            println!(
-                "{}",
-                json!({
-                    "path": rp.display(),
-                    "entries": [{"type": "file", "size": info.size, "name": rp.file_name()}],
-                })
-            );
+            crate::ui::json::write_line(&json!({
+                "schema_version":SCHEMA_VERSION,"command":"ls","path": rp.display(),
+                "entries": [{"type": "file", "size": info.size, "name": rp.file_name()}],
+            }))?;
         } else {
-            println!("- {}  {}", format_bytes(info.size as f64), rp.file_name());
+            println!(
+                "- {}  {}",
+                format_bytes(info.size as f64),
+                terminal_text(rp.file_name())
+            );
         }
         return Ok(());
     }
@@ -53,7 +55,9 @@ pub async fn ls(path: &Path) -> Result<()> {
                 })
             })
             .collect();
-        println!("{}", json!({"path": rp.display(), "entries": entries_json}));
+        crate::ui::json::write_line(
+            &json!({"schema_version": SCHEMA_VERSION,"command":"ls","path": rp.display(), "entries": entries_json}),
+        )?;
         return Ok(());
     }
     let max_size_width = entries
@@ -74,7 +78,13 @@ pub async fn ls(path: &Path) -> Result<()> {
         } else {
             format_bytes(*size as f64)
         };
-        println!("{} {:>w$}  {}", kind, size_str, name, w = max_size_width);
+        println!(
+            "{} {:>w$}  {}",
+            kind,
+            size_str,
+            terminal_text(name),
+            w = max_size_width
+        );
     }
     Ok(())
 }
@@ -84,18 +94,17 @@ pub async fn stat(path: &Path) -> Result<()> {
     let info = remote_stat(&rp).await.map_err(into_anyhow)?;
     let kind = if info.is_dir { "directory" } else { "file" };
     if is_json_mode() {
-        println!(
-            "{}",
-            json!({"path": rp.display(), "type": kind, "size": info.size})
-        );
+        crate::ui::json::write_line(
+            &json!({"schema_version": SCHEMA_VERSION,"command":"stat","path": rp.display(), "type": kind, "size": info.size}),
+        )?;
         return Ok(());
     }
     if info.is_dir {
-        println!("{}: {}", rp.display(), kind);
+        println!("{}: {}", terminal_text(&rp.display()), kind);
     } else {
         println!(
             "{}: {} ({} bytes, {})",
-            rp.display(),
+            terminal_text(&rp.display()),
             kind,
             info.size,
             format_bytes(info.size as f64)
@@ -108,16 +117,18 @@ pub async fn du(path: &Path) -> Result<()> {
     let rp = resolved(path).await?;
     let total = remote_total_size(&rp, true).await.map_err(into_anyhow)?;
     if is_json_mode() {
-        println!(
-            "{}",
-            json!({
-                "path": rp.display(),
-                "bytes": total,
-                "human": format_bytes(total as f64),
-            })
-        );
+        crate::ui::json::write_line(&json!({
+            "path": rp.display(),
+            "schema_version": SCHEMA_VERSION,"command":"du",
+            "bytes": total,
+            "human": format_bytes(total as f64),
+        }))?;
     } else {
-        println!("{}\t{}", format_bytes(total as f64), rp.display());
+        println!(
+            "{}\t{}",
+            format_bytes(total as f64),
+            terminal_text(&rp.display())
+        );
     }
     Ok(())
 }
@@ -133,12 +144,11 @@ pub async fn hash(path: &Path) -> Result<()> {
     }
     let hex = remote_file_hash(&rp, None).await.map_err(into_anyhow)?;
     if is_json_mode() {
-        println!(
-            "{}",
-            json!({"path": rp.display(), "hash": hex, "algo": "blake3"})
-        );
+        crate::ui::json::write_line(
+            &json!({"schema_version": SCHEMA_VERSION,"command":"hash","path": rp.display(), "hash": hex, "algo": "blake3"}),
+        )?;
     } else {
-        println!("{}  {}", hex, rp.display());
+        println!("{}  {}", hex, terminal_text(&rp.display()));
     }
     Ok(())
 }

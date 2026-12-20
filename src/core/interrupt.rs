@@ -6,10 +6,11 @@
 
 use crate::core::error::BcmrError;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 
-static REQUESTED: AtomicBool = AtomicBool::new(false);
+static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
+static RECOVERING: AtomicUsize = AtomicUsize::new(0);
 static NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 #[must_use = "retain the interrupt guard through all operation and source cleanup phases"]
@@ -22,11 +23,47 @@ impl Drop for InterruptGuard {
 }
 
 pub fn request() {
-    REQUESTED.store(true, Ordering::Release);
-    NOTIFY.notify_waiters();
+    request_exit(130);
 }
 
-fn error() -> BcmrError {
+fn request_exit(code: u8) {
+    if EXIT_CODE
+        .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        NOTIFY.notify_waiters();
+    }
+}
+
+pub fn exit_code() -> u8 {
+    match EXIT_CODE.load(Ordering::SeqCst) {
+        0 => 130,
+        code => code,
+    }
+}
+
+// A signal handler must not exit between quarantine and restoration. Both
+// sides publish their intent before checking the other side's flag.
+pub(crate) struct RecoveryGuard;
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        RECOVERING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn protect_cleanup() -> Result<RecoveryGuard, BcmrError> {
+    RECOVERING.fetch_add(1, Ordering::SeqCst);
+    let guard = RecoveryGuard;
+    check()?;
+    Ok(guard)
+}
+
+pub fn cleanup_in_progress() -> bool {
+    RECOVERING.load(Ordering::SeqCst) != 0
+}
+
+pub(crate) fn error() -> BcmrError {
     BcmrError::Io(std::io::Error::new(
         std::io::ErrorKind::Interrupted,
         "operation interrupted",
@@ -34,7 +71,7 @@ fn error() -> BcmrError {
 }
 
 pub fn check() -> Result<(), BcmrError> {
-    if REQUESTED.load(Ordering::Acquire) {
+    if EXIT_CODE.load(Ordering::SeqCst) != 0 {
         Err(error())
     } else {
         Ok(())
@@ -46,7 +83,7 @@ pub async fn cancelled() {
         let notified = NOTIFY.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if REQUESTED.load(Ordering::Acquire) {
+        if EXIT_CODE.load(Ordering::SeqCst) != 0 {
             return;
         }
         notified.await;
@@ -56,6 +93,21 @@ pub async fn cancelled() {
 /// Register the OS listener before returning, rather than leaving a race until
 /// the spawned task receives its first poll. The caller keeps this guard for
 /// the whole command, through every destination and captured source cleanup.
+#[cfg(unix)]
+pub async fn install() -> std::io::Result<InterruptGuard> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(InterruptGuard(tokio::spawn(async move {
+        tokio::select! {
+            Some(()) = interrupt.recv() => request(),
+            Some(()) = terminate.recv() => request_exit(143),
+            else => {}
+        }
+    })))
+}
+
+#[cfg(not(unix))]
 pub async fn install() -> std::io::Result<InterruptGuard> {
     let mut signal = Box::pin(tokio::signal::ctrl_c());
     let received = std::future::poll_fn(|context| {

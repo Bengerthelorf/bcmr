@@ -22,24 +22,26 @@ pub(crate) use attrs::{get_remote_attrs, set_remote_attrs};
 pub use cleanup::RemoteCleanupPlan;
 #[allow(unused_imports)]
 pub use ops::{
-    complete_remote_path, expand_remote_tilde, remote_file_hash, remote_file_size,
-    remote_list_files, remote_list_shallow, remote_path_is_directory, remote_remove, remote_stat,
-    remote_total_size, resolve_remote_home, validate_ssh_connection,
+    complete_remote_path, expand_remote_tilde, remote_directory_probe, remote_file_hash,
+    remote_file_size, remote_list_files, remote_list_shallow, remote_path_is_directory,
+    remote_remove, remote_stat, remote_total_size, resolve_remote_home, validate_ssh_connection,
 };
 pub use patterns::expand_remote_star;
 pub use resume::{check_resume_state, ResumeDecision};
 pub use sftp_cleanup::SftpCleanupPlan;
-#[allow(unused_imports)]
-pub(crate) use ssh_cmd::metadata_command;
 #[allow(unused_imports)] // Command binary relay streams.
 pub(crate) use ssh_cmd::ssh_command;
 #[allow(unused_imports)]
 pub(crate) use ssh_cmd::ssh_error_message;
 #[allow(unused_imports)]
+pub(crate) use ssh_cmd::{capture_metadata, drain_diagnostics, metadata_command};
+#[allow(unused_imports)]
 pub use transfer::{
     download_directory, download_file, ensure_remote_directories, ensure_remote_tree,
     upload_directory, upload_file,
 };
+#[allow(unused_imports)] // The check command supplies a source-relative predicate.
+pub(crate) use tree::inventory_remote_selected;
 #[allow(unused_imports)]
 pub use tree::{create_remote_symlink, inventory_remote, RemoteTreeEntry};
 
@@ -139,6 +141,28 @@ impl RemotePath {
             port: self.port,
             path,
         }
+    }
+
+    /// A bare tilde names the whole login directory. A destructive operand
+    /// must name a child, or spell the directory explicitly.
+    pub fn is_home_shorthand(&self) -> bool {
+        let path = self.path.trim_end_matches('/');
+        path.starts_with('~') && !path.contains('/')
+    }
+
+    pub fn validate_removal(&self) -> Result<(), crate::core::error::BcmrError> {
+        self.reject_unsafe()?;
+        let path = self.path.trim_end_matches('/');
+        if path.is_empty()
+            || self.is_home_shorthand()
+            || matches!(path.rsplit('/').next(), Some("." | ".."))
+        {
+            return Err(crate::core::error::BcmrError::InvalidInput(format!(
+                "Cannot remove '{}': name a specific directory or file instead of the login directory, '.' or '..'",
+                self.display()
+            )));
+        }
+        Ok(())
     }
 
     pub async fn expand_tilde(&mut self) -> Result<(), crate::core::error::BcmrError> {

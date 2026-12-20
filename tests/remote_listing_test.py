@@ -3,9 +3,13 @@
 
 Run with BCMR=/absolute/path/to/bcmr python3 tests/remote_listing_test.py.
 """
-import os
 import errno
+import json
+import os
 from pathlib import Path
+import shlex
+import shutil
+import subprocess
 import unittest
 
 import star_copy_test as fixture
@@ -25,13 +29,32 @@ class RemoteListingTests(unittest.TestCase):
         # Exercise the production fallback on GNU and BSD hosts alike; the
         # actual traversal and stat operations still use the system tools.
         command = self.bin / "find"
-        command.write_text("""#!/bin/sh
+        command.write_text(f"""#!/bin/sh
 for arg do
     if [ "$arg" = -printf ]; then exit 1; fi
 done
-exec /usr/bin/find "$@"
+exec {shlex.quote(shutil.which("find") or "/usr/bin/find")} "$@"
 """)
         command.chmod(0o755)
+
+    def test_shallow_ls_is_portable_and_propagates_find_errors(self):
+        self.force_portable_find()
+        self.put(self.home, "list/first", "data")
+        self.put(self.home, "list/with space/nested", "skip")
+        def listing():
+            return subprocess.run([fixture.BCMR, "ls", "--json", "legacy:list"],
+                                  env=self.env, cwd=self.local, text=True,
+                                  capture_output=True, timeout=15)
+        result = listing()
+        self.assert_ok(result)
+        entries = json.loads(result.stdout)["entries"]
+        self.assertEqual([entry["name"] for entry in entries], ["first", "with space"])
+        self.assertEqual(entries[0]["size"], 4)
+        self.assertEqual(entries[1]["type"], "directory")
+        (self.bin / "find").write_text("#!/bin/sh\nexit 1\n")
+        result = listing()
+        self.assertEqual(result.returncode, 2, result)
+        self.assertEqual(json.loads(result.stdout)["status"], "error")
 
     # Excluded names need not be representable by the SSH path protocol.
     def test_excluded_non_utf8_leaf_is_pruned_before_name_validation(self):
@@ -125,11 +148,11 @@ if len(command) >= 4 and command[:2] == ['sh', '-c'] and command[3] == 'bcmr-tre
         self.force_portable_find()
         self.put(self.home, "tree/STAT_FAIL", "unreadable metadata fixture")
         command = self.bin / "stat"
-        command.write_text("""#!/bin/sh
+        command.write_text(f"""#!/bin/sh
 for arg do
     case "$arg" in *STAT_FAIL) printf 'fixture stat failure\n' >&2; exit 1;; esac
 done
-exec /usr/bin/stat "$@"
+exec {shlex.quote(shutil.which("stat") or "/usr/bin/stat")} "$@"
 """)
         command.chmod(0o755)
         result = self.run_bcmr("copy", "-r", f"legacy:{self.home / 'tree'}", self.dest)

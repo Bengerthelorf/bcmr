@@ -1,7 +1,237 @@
+use crate::core::error::BcmrError;
 use std::io;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct FileFingerprint {
+    pub(crate) len: u64,
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) kind: u8,
+    readonly: bool,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    pub(crate) mode: u32,
+    #[cfg(unix)]
+    mtime_seconds: i64,
+    #[cfg(unix)]
+    mtime_nanoseconds: i64,
+    #[cfg(unix)]
+    ctime_seconds: i64,
+    #[cfg(unix)]
+    ctime_nanoseconds: i64,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    attributes: u32,
+}
+
+impl FileFingerprint {
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_file() {
+            1
+        } else if file_type.is_dir() {
+            2
+        } else if file_type.is_symlink() {
+            3
+        } else {
+            4
+        };
+
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            kind,
+            readonly: metadata.permissions().readonly(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            mode: metadata.mode(),
+            #[cfg(unix)]
+            mtime_seconds: metadata.mtime(),
+            #[cfg(unix)]
+            mtime_nanoseconds: metadata.mtime_nsec(),
+            #[cfg(unix)]
+            ctime_seconds: metadata.ctime(),
+            #[cfg(unix)]
+            ctime_nanoseconds: metadata.ctime_nsec(),
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+            #[cfg(windows)]
+            attributes: metadata.file_attributes(),
+        }
+    }
+}
+
+pub(crate) fn open_regular_source(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected a regular source file: '{}'", path.display()),
+        ));
+    }
+    Ok((file, metadata))
+}
+
+pub(crate) async fn open_upload_source(
+    path: &Path,
+    size: u64,
+) -> Result<(tokio::fs::File, FileFingerprint), BcmrError> {
+    let source = path.to_owned();
+    let (file, metadata) =
+        tokio::task::spawn_blocking(move || open_regular_source(&source)).await??;
+    if metadata.len() != size {
+        return Err(BcmrError::SourceChanged(path.to_owned()));
+    }
+    Ok((
+        tokio::fs::File::from_std(file),
+        FileFingerprint::from_metadata(&metadata),
+    ))
+}
+
+pub(crate) async fn confirm_upload_source(
+    path: &Path,
+    snapshot: &FileFingerprint,
+) -> Result<(), BcmrError> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if FileFingerprint::from_metadata(&metadata) == *snapshot => Ok(()),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Err(BcmrError::SourceChanged(path.to_owned())),
+    }
+}
+
+/// Bind lookup and deletion to the same directory. Search permission
+/// suffices on platforms with a path-only open operation.
+#[cfg(unix)]
+pub(crate) fn open_search_directory(path: &Path) -> io::Result<std::fs::File> {
+    use rustix::fs::{open, Mode, OFlags};
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let access = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let access = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "macos"
+    )))]
+    let access = OFlags::RDONLY;
+    Ok(open(
+        path,
+        access | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_link_count(file: &std::fs::File) -> io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    let result = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle() as HANDLE, information.as_mut_ptr())
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let information = unsafe { information.assume_init() };
+    Ok(information.nNumberOfLinks as u64)
+}
+
+/// Create a private directory for local state, or check an existing one.
+/// Never chmod a pre-existing path or accept a symlink as its final component.
+pub(crate) fn state_dir(dir: &Path, create: bool) -> io::Result<()> {
+    if create {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir)?;
+    }
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::other(format!(
+            "expected a real state directory at '{}'",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("state directory '{}' must be owned by the current user and not writable by others",dir.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check both the directory entry and opened object. Never block opening a
+/// FIFO, including one substituted between the two checks.
+pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular state file"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular state file"));
+    }
+    Ok(file)
+}
+
+/// Check that the name still refers to the state file whose contents were
+/// inspected. Call only inside a previously validated state directory.
+pub(crate) fn remove_observed(path: &Path, file: std::fs::File) -> io::Result<()> {
+    let expected = same_file::Handle::from_file(file)?;
+    let current = same_file::Handle::from_file(open_regular(path)?)?;
+    if current != expected {
+        return Err(io::Error::other("state file changed during cleanup"));
+    }
+    std::fs::remove_file(path)
+}
 
 /// macOS `fsync()` only reaches the drive cache; `F_FULLFSYNC` forces a
 /// controller-level flush.
@@ -183,10 +413,12 @@ pub async fn create_dir_all_durable_async(path: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?
 }
 
+#[allow(dead_code)] // Best-effort public API for library callers.
 pub fn fsync_dir(dir: &Path) {
     let _ = durable_sync_dir(dir);
 }
 
+#[allow(dead_code)] // Best-effort public API for library callers.
 pub async fn fsync_dir_async(dir: &Path) {
     let dir = dir.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || fsync_dir(&dir)).await;

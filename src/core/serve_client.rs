@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
 
@@ -51,6 +50,22 @@ pub struct ServeClient {
     remote_paths: Option<paths::RemotePaths>,
 }
 
+/// A file only counts as complete after its atomic publication succeeds.
+#[derive(Clone, Copy)]
+pub(crate) enum DownloadEvent {
+    Started,
+    Chunk { delta: u64, position: u64 },
+    Verifying,
+    Published,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum UploadEvent {
+    Started,
+    Chunk(u64),
+    Sent,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileTransfer {
     pub remote: String,
@@ -65,11 +80,13 @@ impl ServeClient {
     }
 
     pub async fn connect_with_caps(ssh_target: &str, caps: u8) -> Result<Self, BcmrError> {
-        let spawn = ssh_transport::spawn_remote(ssh_target).await?;
-        let mut client = Self::from_ssh_spawn(spawn);
-        client.remote_paths = Some(paths::RemotePaths::new(ssh_target));
-        client.handshake(caps).await?;
-        Ok(client)
+        ssh_transport::handshake(ssh_target, |spawn| async move {
+            let mut client = Self::from_ssh_spawn(spawn);
+            client.remote_paths = Some(paths::RemotePaths::new(ssh_target));
+            client.handshake(caps).await?;
+            Ok(client)
+        })
+        .await
     }
 
     fn from_ssh_spawn(spawn: ssh_transport::SshSpawn) -> Self {
@@ -115,8 +132,14 @@ impl ServeClient {
         .await?;
         match self.recv().await? {
             Message::Welcome {
-                caps: server_caps, ..
+                version,
+                caps: server_caps,
             } => {
+                if version != PROTOCOL_VERSION {
+                    return Err(BcmrError::InvalidInput(format!(
+                        "incompatible serve protocol {version}, expected {PROTOCOL_VERSION}"
+                    )));
+                }
                 let effective = caps & server_caps;
                 self.algo = CompressionAlgo::negotiate(caps, server_caps);
                 self.dedup_enabled = (effective & CAP_DEDUP) != 0;
@@ -152,14 +175,14 @@ impl ServeClient {
     async fn send(&mut self, msg: &Message) -> Result<(), BcmrError> {
         if self.poisoned {
             return Err(BcmrError::InvalidInput(
-                "ServeClient poisoned after a prior pipelined error; drop and reconnect".into(),
+                "ServeClient poisoned after a prior transfer error; drop and reconnect".into(),
             ));
         }
         let msg = self.normalize_message(msg).await?;
         let w = self
             .writer
             .as_mut()
-            .ok_or_else(|| BcmrError::InvalidInput("connection closed".into()))?;
+            .ok_or_else(|| BcmrError::unexpected_eof("serve connection closed"))?;
         let tx = self.tx.as_mut().ok_or_else(BcmrError::send_framing_taken)?;
         tx.write_message(w, &msg).await?;
         w.flush().await?;
@@ -169,13 +192,13 @@ impl ServeClient {
     async fn recv(&mut self) -> Result<Message, BcmrError> {
         if self.poisoned {
             return Err(BcmrError::InvalidInput(
-                "ServeClient poisoned after a prior pipelined error; drop and reconnect".into(),
+                "ServeClient poisoned after a prior transfer error; drop and reconnect".into(),
             ));
         }
         self.rx
             .read_message(&mut self.reader)
             .await?
-            .ok_or_else(|| BcmrError::InvalidInput("server closed connection unexpectedly".into()))
+            .ok_or_else(|| BcmrError::unexpected_eof("server closed connection unexpectedly"))
     }
 
     async fn recv_expect<T>(
@@ -212,20 +235,7 @@ async fn write_file_data_frames<W>(
     writer: &mut W,
     tx: &mut SendHalf,
     data: &Path,
-    algo: CompressionAlgo,
-    on_chunk: &(impl Fn(u64) + ?Sized),
-) -> Result<(), BcmrError>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    write_file_data_frames_from(writer, tx, data, 0, algo, on_chunk).await
-}
-
-async fn write_file_data_frames_from<W>(
-    writer: &mut W,
-    tx: &mut SendHalf,
-    data: &Path,
-    offset: u64,
+    range: std::ops::Range<u64>,
     algo: CompressionAlgo,
     on_chunk: &(impl Fn(u64) + ?Sized),
 ) -> Result<(), BcmrError>
@@ -233,22 +243,33 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncSeekExt;
-    let mut file = File::open(data).await?;
-    if offset > 0 {
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let (mut file, snapshot) = crate::core::io::open_upload_source(data, range.end).await?;
+    if range.start > 0 {
+        file.seek(std::io::SeekFrom::Start(range.start)).await?;
     }
-    let mut buf = vec![0u8; DEDUP_BLOCK_SIZE.min(crate::core::bandwidth::chunk_size())];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
+    let mut remaining = range
+        .end
+        .checked_sub(range.start)
+        .ok_or_else(|| BcmrError::InvalidInput("upload offset past end of file".into()))?;
+    let capacity = DEDUP_BLOCK_SIZE.min(crate::core::bandwidth::chunk_size());
+    let mut buf = vec![0u8; remaining.min(capacity as u64) as usize];
+    while remaining != 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).await?;
         crate::core::bandwidth::acquire(n).await;
-        let frame = compress::encode_block(algo, buf[..n].to_vec())?;
+        // Transfer ownership of the last (often only) buffer to the frame.
+        let payload = if n as u64 == remaining {
+            buf.truncate(n);
+            std::mem::take(&mut buf)
+        } else {
+            buf[..n].to_vec()
+        };
+        let frame = compress::encode_block(algo, payload)?;
         tx.write_message(writer, &frame).await?;
         on_chunk(n as u64);
+        remaining -= n as u64;
     }
-    Ok(())
+    crate::core::io::confirm_upload_source(data, &snapshot).await
 }
 
 fn decode_hex32(hex: &str) -> Result<[u8; 32], BcmrError> {

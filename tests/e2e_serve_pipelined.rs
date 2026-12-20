@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, feature = "test-support"))]
 
 mod common;
 
@@ -376,6 +376,52 @@ async fn serve_pipelined_get_refuses_a_destination_replaced_after_staging() {
         "the transfer must not overwrite the competing destination entry"
     );
     drop(client);
+}
+
+#[tokio::test]
+async fn verified_get_rechecks_the_remote_name_after_receiving_a_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    let destination = directory.path().join("output");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let files = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let remote = source.join(name);
+            let local = destination.join(name);
+            fs::write(&remote, b"sent").unwrap();
+            fs::write(&local, b"original").unwrap();
+            FileTransfer {
+                remote: remote.to_string_lossy().into_owned(),
+                local,
+                size: 4,
+                metadata: None,
+            }
+        })
+        .collect();
+    let mut client = ServeClient::connect_local().await.unwrap();
+    let result = client
+        .pipelined_get_files(
+            files,
+            false,
+            true,
+            |index, _, _| {
+                if index == 1 {
+                    fs::write(source.join("first"), b"edit").unwrap();
+                }
+            },
+            |_| {},
+        )
+        .await;
+    assert!(
+        matches!(result, Err(bcmr::core::error::BcmrError::SourceChanged(_))),
+        "{result:?}"
+    );
+    for name in ["first", "second"] {
+        assert_eq!(fs::read(destination.join(name)).unwrap(), b"original");
+    }
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 2);
 }
 
 #[tokio::test]

@@ -9,14 +9,16 @@ pub(crate) fn start_scanning_runner(
     operation: &str,
     first_display: Option<&str>,
 ) -> Result<Option<ProgressRunner>> {
-    if !is_json_mode() {
+    let prompting = args.should_prompt_for_overwrite()
+        || (matches!(args, Commands::Remove { .. }) && !args.is_force() && !args.is_yes());
+    if !is_json_mode() && (!crate::ui::operation::live() || prompting) {
         return Ok(None);
     }
     let runner = ProgressRunner::new(
         0,
         progress_mode(args),
         args.is_quiet(),
-        true,
+        is_json_mode(),
         crate::core::cleanup::cleanup_partial_files,
     )?;
     runner.set_operation_type(operation);
@@ -40,7 +42,7 @@ pub(crate) fn resume_or_new_runner(
         r.set_scanning(false);
         r.set_verify_mode(args.is_verify());
         if let Some(name) = first_display {
-            r.set_current_file(name, total_size);
+            r.set_current_file(name, 0);
         }
         return Ok(r);
     }
@@ -54,7 +56,7 @@ pub(crate) fn resume_or_new_runner(
     r.set_operation_type(operation);
     r.set_verify_mode(args.is_verify());
     if let Some(name) = first_display {
-        r.set_current_file(name, total_size);
+        r.set_current_file(name, 0);
     }
     Ok(r)
 }

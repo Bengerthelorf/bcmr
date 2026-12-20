@@ -2,13 +2,19 @@
 
 mod common;
 
-use common::{bytes_to_hex, cas_test_lock, create_file, spawn_serve, ServeChild};
+#[cfg(feature = "test-support")]
+use bcmr::core::checksum;
+#[cfg(feature = "test-support")]
+use bcmr::core::serve_client::ServeClient;
+#[cfg(feature = "test-support")]
+use common::{bytes_to_hex, cas_test_lock, create_file};
+use common::{spawn_serve, ServeChild};
+#[cfg(feature = "test-support")]
 use std::fs;
+#[cfg(feature = "test-support")]
 use std::sync::{Arc, Mutex};
 
-use bcmr::core::checksum;
-use bcmr::core::serve_client::ServeClient;
-
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_handshake() {
     let client = ServeClient::connect_local().await.unwrap();
@@ -307,6 +313,7 @@ async fn serve_put_size_bound_rejects_short_write() {
     let _ = child.wait().await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_stat_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -321,6 +328,7 @@ async fn serve_stat_file() {
     assert!(!is_dir);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_stat_nonexistent() {
     let dir = tempfile::tempdir().unwrap();
@@ -333,6 +341,7 @@ async fn serve_stat_nonexistent() {
     assert!(result.is_err(), "expected error for nonexistent path");
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_list_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -357,6 +366,7 @@ async fn serve_list_directory() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_hash_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -375,6 +385,7 @@ async fn serve_hash_file() {
     assert_eq!(bytes_to_hex(&server_hash), local_hex);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_get_download() {
     let dir = tempfile::tempdir().unwrap();
@@ -406,6 +417,7 @@ async fn serve_get_download() {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_get_compressible_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
@@ -435,6 +447,7 @@ async fn serve_get_compressible_roundtrip() {
     assert_eq!(data, text.as_bytes());
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn serve_cas_lru_eviction_under_load() {
@@ -490,6 +503,7 @@ async fn serve_cas_lru_eviction_under_load() {
     std::env::remove_var("BCMR_CAS_CAP_MB");
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn serve_dedup_repeats_use_cas() {
@@ -519,6 +533,7 @@ async fn serve_dedup_repeats_use_cas() {
     std::env::remove_var("BCMR_CAS_DIR");
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_get_fast_returns_no_hash_but_correct_bytes() {
     use bcmr::core::protocol::CAP_FAST;
@@ -554,6 +569,7 @@ async fn serve_get_fast_returns_no_hash_but_correct_bytes() {
     assert_eq!(dst_hash, src_hash, "fast-mode download must match source");
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_get_fast_with_offset_past_eof_returns_empty() {
     use bcmr::core::protocol::CAP_FAST;
@@ -587,6 +603,7 @@ async fn serve_get_fast_with_offset_past_eof_returns_empty() {
     assert!(data.is_empty(), "expected no bytes beyond EOF");
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_put_compressible_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
@@ -606,6 +623,7 @@ async fn serve_put_compressible_roundtrip() {
     assert_eq!(dst_hash, local_hash);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_put_upload() {
     let dir = tempfile::tempdir().unwrap();
@@ -626,6 +644,7 @@ async fn serve_put_upload() {
     assert_eq!(dst_hash, local_hash);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_put_refuses_to_replace_an_existing_destination_by_default() {
     let dir = tempfile::tempdir().unwrap();
@@ -649,6 +668,7 @@ async fn serve_put_refuses_to_replace_an_existing_destination_by_default() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_put_overwrite_atomically_replaces_an_existing_destination() {
     let dir = tempfile::tempdir().unwrap();
@@ -677,6 +697,7 @@ async fn serve_put_overwrite_atomically_replaces_an_existing_destination() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_get_with_offset() {
     let dir = tempfile::tempdir().unwrap();
@@ -705,6 +726,7 @@ async fn serve_get_with_offset() {
     assert_eq!(data, expected_second_half);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_mkdir() {
     let dir = tempfile::tempdir().unwrap();
@@ -717,6 +739,7 @@ async fn serve_mkdir() {
     assert!(nested.is_dir(), "nested directory a/b/c should exist");
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_resume_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -737,6 +760,7 @@ async fn serve_resume_check() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_resume_nonexistent() {
     let dir = tempfile::tempdir().unwrap();

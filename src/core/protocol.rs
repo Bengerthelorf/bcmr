@@ -11,6 +11,12 @@ pub use io::{read_message, write_message};
 
 pub const PROTOCOL_VERSION: u8 = 2;
 
+/// Maximum payload size in the existing plain transport.
+pub(crate) const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Stay within both the plain and direct transport limits, including
+/// length, type, block size and count. Larger files use streaming PUT.
+pub(super) const MAX_DEDUP_BLOCKS: usize = (MAX_FRAME_SIZE - 13) / 32;
+
 /// Maximum uncompressed content block carried by a Data message.
 pub const MAX_CONTENT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
@@ -173,7 +179,7 @@ pub struct ListEntry {
     pub is_dir: bool,
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(PartialEq, Clone)]
 pub enum Message {
     Hello {
         version: u8,
@@ -276,6 +282,42 @@ pub enum Message {
     },
 }
 
+// Unexpected messages appear in diagnostics on both ends of a connection.
+// Format only the type, never session material, paths or payload bytes.
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Hello { .. } => "Hello",
+            Self::List { .. } => "List",
+            Self::Stat { .. } => "Stat",
+            Self::Hash { .. } => "Hash",
+            Self::Get { .. } => "Get",
+            Self::Put { .. } => "Put",
+            Self::Mkdir { .. } => "Mkdir",
+            Self::Resume { .. } => "Resume",
+            Self::Done => "Done",
+            Self::OpenDirectChannel => "OpenDirectChannel",
+            Self::AuthHello { .. } => "AuthHello",
+            Self::PutChunked { .. } => "PutChunked",
+            Self::GetChunked { .. } => "GetChunked",
+            Self::Truncate { .. } => "Truncate",
+            Self::Welcome { .. } => "Welcome",
+            Self::Ok { .. } => "Ok",
+            Self::Error { .. } => "Error",
+            Self::Data { .. } => "Data",
+            Self::DataCompressed { .. } => "DataCompressed",
+            Self::HaveBlocks { .. } => "HaveBlocks",
+            Self::MissingBlocks { .. } => "MissingBlocks",
+            Self::StatResponse { .. } => "StatResponse",
+            Self::HashResponse { .. } => "HashResponse",
+            Self::ListResponse { .. } => "ListResponse",
+            Self::ResumeResponse { .. } => "ResumeResponse",
+            Self::DirectChannelReady { .. } => "DirectChannelReady",
+            Self::AuthChallenge { .. } => "AuthChallenge",
+        })
+    }
+}
+
 pub fn validate_data_message(message: &Message) -> std::io::Result<()> {
     match message {
         Message::Data { payload } => validate_content_block_size(payload.len()),
@@ -285,5 +327,39 @@ pub fn validate_data_message(message: &Message) -> std::io::Result<()> {
             ..
         } => compressed_block_size(*algo, *original_size).map(|_| ()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::Message;
+
+    #[test]
+    fn unexpected_frames_never_expose_payloads_or_session_material() {
+        for (message, kind) in [
+            (
+                Message::DirectChannelReady {
+                    addr: "private:123".into(),
+                    session_key: [37; 32],
+                },
+                "DirectChannelReady",
+            ),
+            (Message::AuthHello { mac: [53; 32] }, "AuthHello"),
+            (
+                Message::Data {
+                    payload: vec![97; 4096],
+                },
+                "Data",
+            ),
+            (
+                Message::Error {
+                    message: "sensitive text".into(),
+                },
+                "Error",
+            ),
+        ] {
+            assert_eq!(format!("{message:?}"), kind);
+            assert_eq!(format!("{message:#?}"), kind);
+        }
     }
 }

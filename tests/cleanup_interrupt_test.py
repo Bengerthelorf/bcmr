@@ -296,7 +296,7 @@ finally:
             "os.execv(" + repr(str(proxy)) + ", ['sftp-delay-proxy'])")
         transport.write_text(script)
 
-    def run_interrupted_cleanup(self, mixed=False, json_mode=False):
+    def run_interrupted_cleanup(self, mixed=False, json_mode=False, stop_signal=signal.SIGINT):
         remote = self.put(self.home, "remote-source", "captured remote payload")
         published = self.dest / remote.name
         self.delay_cleanup_read(published)
@@ -322,9 +322,9 @@ finally:
             self.assertEqual(published.read_text(), "captured remote payload")
             if local is not None:
                 self.assertEqual((self.dest / local.name).read_text(), "captured local payload")
-            child.send_signal(signal.SIGINT)
+            child.send_signal(stop_signal)
             stdout, stderr = child.communicate(timeout=8)
-            self.assertEqual(child.returncode, 130, stdout + stderr)
+            self.assertEqual(child.returncode, 128 + stop_signal, stdout + stderr)
             self.assertEqual(remote.read_text(), "captured remote payload")
             if local is not None:
                 self.assertEqual(local.read_text(), "captured local payload")
@@ -334,6 +334,7 @@ finally:
                 terminals = [event for event in events if event.get("type") == "result"]
                 self.assertEqual(len(terminals), 1, events)
                 self.assertEqual(terminals[0].get("status"), "error", events)
+                self.assertEqual(terminals[0].get("error_kind"), "cancelled", events)
         finally:
             if child.poll() is None:
                 child.kill()
@@ -344,6 +345,9 @@ finally:
 
     def test_sigint_before_cleanup_mutations_preserves_mixed_sources(self):
         self.run_interrupted_cleanup(mixed=True)
+
+    def test_sigterm_before_cleanup_mutations_preserves_mixed_sources(self):
+        self.run_interrupted_cleanup(mixed=True, json_mode=True, stop_signal=signal.SIGTERM)
 
     def test_json_cleanup_interrupt_retains_typed_exit_status(self):
         self.run_interrupted_cleanup(json_mode=True)

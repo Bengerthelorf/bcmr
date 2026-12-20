@@ -1,4 +1,4 @@
-use super::ssh_cmd::{shell_escape, ssh_command, ssh_error_message};
+use super::ssh_cmd::{command_error_message, shell_escape, ssh_command};
 use super::RemotePath;
 use crate::core::error::BcmrError;
 use crate::core::traversal::is_remote_entry_excluded;
@@ -11,6 +11,26 @@ pub struct RemoteTreeEntry {
     pub is_dir: bool,
     /// Present only for a preserved symlink; such entries are always leaves.
     pub link_target: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CapturedTrees(std::collections::HashMap<(String, String), Vec<RemoteTreeEntry>>);
+
+impl CapturedTrees {
+    fn key(source: &RemotePath) -> (String, String) {
+        (
+            source.ssh_target(),
+            source.path.trim_end_matches('/').to_owned(),
+        )
+    }
+
+    pub(super) fn insert(&mut self, source: &RemotePath, entries: Vec<RemoteTreeEntry>) {
+        self.0.insert(Self::key(source), entries);
+    }
+
+    pub fn get(&self, source: &RemotePath) -> Option<&[RemoteTreeEntry]> {
+        self.0.get(&Self::key(source)).map(Vec::as_slice)
+    }
 }
 
 // A directory response carries non-following metadata for its immediate
@@ -110,12 +130,11 @@ async fn probe(remote: &RemotePath, no_deref: bool) -> Result<Probe, BcmrError> 
         shell_escape(&remote.path),
         if no_deref { "preserve" } else { "follow" },
     );
-    let output = ssh_command(&remote.ssh_target())
-        .arg(command)
-        .output()
-        .await?;
+    let output =
+        super::ssh_cmd::capture_listing(ssh_command(&remote.ssh_target()).arg(command)).await?;
     if !output.status.success() {
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            output.status,
             &String::from_utf8_lossy(&output.stderr),
             &format!("Cannot inventory source '{remote}'"),
         )));
@@ -124,9 +143,12 @@ async fn probe(remote: &RemotePath, no_deref: bool) -> Result<Probe, BcmrError> 
         .stdout
         .strip_suffix(&[0])
         .ok_or_else(|| invalid_listing(remote, "missing final NUL"))?;
-    let fields = bytes.split(|byte| *byte == 0).collect::<Vec<_>>();
-    if fields.len() < 4 {
-        return Err(invalid_listing(remote, "incomplete entry"));
+    let mut records = bytes.split(|byte| *byte == 0);
+    let mut fields = [&[][..]; 4];
+    for field in &mut fields {
+        *field = records
+            .next()
+            .ok_or_else(|| invalid_listing(remote, "incomplete entry"))?;
     }
     let text = |value: &[u8]| -> Result<String, BcmrError> {
         String::from_utf8(value.to_vec())
@@ -156,25 +178,27 @@ async fn probe(remote: &RemotePath, no_deref: bool) -> Result<Probe, BcmrError> 
     } else {
         None
     };
-    if !(fields.len() - 4).is_multiple_of(3) {
-        return Err(invalid_listing(remote, "incomplete child metadata"));
-    }
     let mut children = Vec::new();
-    for record in fields[4..].as_chunks::<3>().0 {
-        let name = record[0];
+    while let Some(name) = records.next() {
+        let (Some(kind), Some(size)) = (records.next(), records.next()) else {
+            return Err(invalid_listing(remote, "incomplete child metadata"));
+        };
         if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
             return Err(invalid_listing(remote, "invalid child name"));
         }
         children.push(ChildRecord {
             name: name.to_vec(),
-            kind: record[1].to_vec(),
-            size: record[2].to_vec(),
+            kind: kind.to_vec(),
+            size: size.to_vec(),
         });
     }
     if !is_dir && !children.is_empty() {
         return Err(invalid_listing(remote, "children on a leaf entry"));
     }
-    children.sort_by(|left, right| left.name.cmp(&right.name));
+    children.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    if children.windows(2).any(|pair| pair[0].name == pair[1].name) {
+        return Err(invalid_listing(remote, "duplicate child name"));
+    }
     Ok(Probe {
         size,
         is_dir,
@@ -189,17 +213,30 @@ pub async fn inventory_remote(
     no_deref: bool,
     excludes: &[regex::Regex],
 ) -> Result<Vec<RemoteTreeEntry>, BcmrError> {
+    inventory_remote_selected(root, no_deref, |relative| {
+        is_remote_entry_excluded(&root.path, relative, excludes)
+    })
+    .await
+}
+
+pub(crate) async fn inventory_remote_selected(
+    root: &RemotePath,
+    no_deref: bool,
+    excluded: impl Fn(&str) -> bool,
+) -> Result<Vec<RemoteTreeEntry>, BcmrError> {
     if super::backend::is_sftp(&root.ssh_target()).await? {
-        return super::sftp_ops::inventory(root, no_deref, excludes).await;
+        return super::sftp_ops::inventory_selected(root, no_deref, excluded).await;
     }
-    if is_remote_entry_excluded(&root.path, "", excludes) {
+    if excluded("") {
         return Ok(Vec::new());
     }
     root.reject_unsafe()?;
     let mut entries = Vec::new();
-    let mut pending = vec![(String::new(), Vec::<String>::new(), None::<ChildRecord>)];
-    while let Some((relative, mut ancestors, cached)) = pending.pop() {
-        if is_remote_entry_excluded(&root.path, &relative, excludes) {
+    let mut pending = vec![(String::new(), 0usize, None::<ChildRecord>)];
+    let mut ancestors = Vec::new();
+    while let Some((relative, depth, cached)) = pending.pop() {
+        ancestors.truncate(depth);
+        if excluded(&relative) {
             continue;
         }
         let remote = if relative.is_empty() {
@@ -255,7 +292,7 @@ pub async fn inventory_remote(
                 } else {
                     format!("{relative}/{name}")
                 };
-                pending.push((path, ancestors.clone(), Some(child)));
+                pending.push((path, depth + 1, Some(child)));
             }
         }
         entries.push(RemoteTreeEntry {
@@ -276,16 +313,17 @@ pub async fn create_remote_symlink(
 ) -> Result<(), BcmrError> {
     let mut staging = super::staged_upload::StagedUpload::create(destination, overwrite).await?;
     let result = async {
-        let output = ssh_command(&staging.remote().ssh_target())
-            .arg(format!(
+        let output = super::ssh_cmd::capture_metadata(
+            ssh_command(&staging.remote().ssh_target()).arg(format!(
                 "ln -s -- '{}' '{}'",
                 shell_escape(link_target),
                 shell_escape(&staging.remote().path)
-            ))
-            .output()
-            .await?;
+            )),
+        )
+        .await?;
         if !output.status.success() {
-            return Err(BcmrError::InvalidInput(ssh_error_message(
+            return Err(BcmrError::InvalidInput(command_error_message(
+                output.status,
                 &String::from_utf8_lossy(&output.stderr),
                 "Cannot create staged symbolic link",
             )));

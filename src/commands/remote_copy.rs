@@ -2,12 +2,9 @@ use crate::cli::{Commands, ProgressMode};
 use crate::config::CONFIG;
 use crate::core::error::BcmrError;
 use crate::core::remote::{self, parse_remote_path, RemotePath};
-use crate::ui::runner::ProgressHandle;
+use crate::ui::runner::{ProgressHandle, ProgressRunner};
 use anyhow::Result;
-use parking_lot::Mutex;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
 mod composite;
 mod endpoint;
@@ -32,31 +29,70 @@ pub(super) fn transfer_options_from_cli(cli: &Commands) -> remote::TransferOptio
 }
 
 pub fn progress_mode(args: &Commands) -> ProgressMode {
-    let requested = args.progress_mode();
+    let requested = match args.progress_mode() {
+        ProgressMode::Auto => match CONFIG.progress.style.to_ascii_lowercase().as_str() {
+            "tui" | "fancy" => ProgressMode::Tui,
+            "inline" => ProgressMode::Inline,
+            "plain" => ProgressMode::Plain,
+            "off" => ProgressMode::Off,
+            _ => ProgressMode::Auto,
+        },
+        explicit => explicit,
+    };
     // Per-file diagnostics share the terminal cursor with the live renderer.
     // Keep verbose output in scrollback instead of redrawing over those lines.
     if args.is_verbose() && requested != ProgressMode::Off {
         return ProgressMode::Plain;
     }
-    if requested != ProgressMode::Auto {
-        return requested;
-    }
-    match CONFIG.progress.style.to_ascii_lowercase().as_str() {
-        "tui" | "fancy" => ProgressMode::Tui,
-        "inline" => ProgressMode::Inline,
-        "plain" => ProgressMode::Plain,
-        "off" => ProgressMode::Off,
-        _ => ProgressMode::Auto,
+    requested
+}
+
+fn report_fallback(args: &Commands, reason: &'static str, message: &str) {
+    crate::ui::operation::record_fallback(reason);
+    if CONFIG.transfer.fallback_warning && !args.is_quiet() && !crate::config::is_json_mode() {
+        eprintln!("bcmr: {message}");
     }
 }
 
-pub(crate) fn finish_json_operation(operation: &str) -> Result<()> {
-    if crate::config::is_json_mode() {
-        let log = crate::config::log_file();
-        let mut renderer =
-            crate::ui::progress::create_renderer(0, ProgressMode::Off, true, true, log.as_ref())?;
-        renderer.set_operation_type(operation);
-        renderer.finish()?;
+fn emit_tree_plan(
+    directories: &[DirectoryTransfer],
+    files: &[TransferItem],
+    upload: bool,
+) -> Result<()> {
+    for directory in directories {
+        emit_transfer_plan(
+            &directory.local_path,
+            &directory.remote,
+            upload,
+            "directory",
+            None,
+        )?;
+    }
+    for file in files {
+        emit_transfer_plan(
+            &file.local_path,
+            &file.remote,
+            upload,
+            "file",
+            Some(file.size),
+        )?;
+    }
+    Ok(())
+}
+
+fn emit_transfer_plan(
+    local: &std::path::Path,
+    remote: &RemotePath,
+    upload: bool,
+    kind: &str,
+    size: Option<u64>,
+) -> Result<()> {
+    let remote = remote.display();
+    let remote = std::path::Path::new(&remote);
+    if upload {
+        crate::ui::json::emit_path_plan("upload", local, Some(remote), kind, size)?;
+    } else {
+        crate::ui::json::emit_path_plan("download", remote, Some(local), kind, size)?;
     }
     Ok(())
 }
@@ -77,9 +113,9 @@ pub(super) const COMPRESSED_EXTENSIONS: &[&str] = &[
 pub(super) const STRIPING_MIN_FILE_SIZE: u64 = 64 * 1024 * 1024;
 
 fn should_compress(items: &[TransferItem]) -> bool {
-    let (mut compressible, mut total) = (0u64, 0u64);
+    let (mut compressible, mut total) = (0u128, 0u128);
     for item in items {
-        total += item.size;
+        total += u128::from(item.size);
         let path_str = if item.is_upload {
             item.local_path.to_str().unwrap_or("")
         } else {
@@ -93,10 +129,55 @@ fn should_compress(items: &[TransferItem]) -> bool {
             .iter()
             .any(|known| known.eq_ignore_ascii_case(ext));
         if !already_compressed {
-            compressible += item.size;
+            compressible += u128::from(item.size);
         }
     }
     total > 0 && compressible * 100 / total > 30
+}
+
+async fn transfer_data<T>(
+    transfer: impl std::future::Future<Output = Result<T, BcmrError>>,
+) -> Result<T, BcmrError> {
+    tokio::select! {
+        biased;
+        _ = crate::core::interrupt::cancelled() => Err(crate::core::interrupt::error()),
+        result = transfer => result,
+    }
+}
+
+async fn transfer_on_worker(
+    (index, item): (usize, TransferItem),
+    slot: usize,
+    progress: &ProgressHandle,
+    opts: &remote::TransferOptions,
+) -> (usize, usize, Result<(), BcmrError>) {
+    let path = if item.is_upload {
+        item.local_path.as_path()
+    } else {
+        std::path::Path::new(&item.remote.path)
+    };
+    let callbacks = remote::TransferCallbacks {
+        on_progress: &|delta| progress.advance_worker(slot, delta, false),
+        on_skip: &|delta| progress.advance_worker(slot, delta, true),
+        on_new_file: &|_, size| progress.start_worker(slot, path, size),
+    };
+    let result = if item.is_upload {
+        remote::upload_file(&item.local_path, &item.remote, callbacks, opts).await
+    } else {
+        transfer_data(remote::download_file(
+            &item.remote,
+            &item.local_path,
+            callbacks,
+            item.size,
+            opts,
+        ))
+        .await
+    };
+    progress.finish_worker(slot);
+    if result.is_ok() {
+        progress.inc_items_processed();
+    }
+    (index, slot, result)
 }
 
 pub(super) async fn run_parallel_transfers(
@@ -105,107 +186,41 @@ pub(super) async fn run_parallel_transfers(
     progress: ProgressHandle,
     opts: &remote::TransferOptions,
 ) -> Result<(), BcmrError> {
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(parallel));
-    let slot_pool: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new((0..parallel).rev().collect()));
-    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut handles = Vec::new();
-
-    for item in items {
-        let sem = Arc::clone(&semaphore);
-        let pool = Arc::clone(&slot_pool);
-        let prog = progress.clone();
-        let errs = Arc::clone(&errors);
-        let task_opts = opts.clone();
-
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
-            let slot = match pool.lock().pop() {
-                Some(s) => s,
-                None => {
-                    errs.lock().push("no available worker slot".to_string());
-                    return;
-                }
-            };
-
-            let file_name = if item.is_upload {
-                item.local_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string()
-            } else {
-                item.remote.file_name().to_string()
-            };
-
-            let worker_bytes = Arc::new(AtomicU64::new(0));
-            let fsize = item.size;
-
-            let wb = Arc::clone(&worker_bytes);
-            let p = prog.clone();
-            let fname = file_name.clone();
-            let progress_cb = move |n: u64| {
-                let total = wb.fetch_add(n, AtomicOrdering::Relaxed) + n;
-                p.with(|r| {
-                    r.inc_current(n);
-                    r.update_worker(slot, &fname, fsize, total);
-                });
-            };
-
-            let p2 = prog.clone();
-            let noop_file_cb = move |name: &str, size: u64| {
-                p2.update_worker(slot, name, size, 0);
-            };
-
-            let p_skip = prog.clone();
-            let skip_cb = move |n: u64| {
-                p_skip.inc_skipped(n);
-            };
-
-            let result = if item.is_upload {
-                remote::upload_file(
-                    &item.local_path,
-                    &item.remote,
-                    remote::TransferCallbacks {
-                        on_progress: &progress_cb,
-                        on_skip: &skip_cb,
-                        on_new_file: &noop_file_cb,
-                    },
-                    &task_opts,
-                )
-                .await
-            } else {
-                remote::download_file(
-                    &item.remote,
-                    &item.local_path,
-                    remote::TransferCallbacks {
-                        on_progress: &progress_cb,
-                        on_skip: &skip_cb,
-                        on_new_file: &noop_file_cb,
-                    },
-                    item.size,
-                    &task_opts,
-                )
-                .await
-            };
-
-            if let Err(e) = result {
-                errs.lock().push(e.to_string());
+    use futures::stream::{FuturesUnordered, StreamExt};
+    // Keep at most P futures alive, including when millions of files were
+    // selected. No detached workers survive cancellation of the parent.
+    let count = parallel
+        .clamp(1, crate::core::MAX_PARALLELISM)
+        .min(items.len());
+    let mut pending = items.into_iter().enumerate();
+    let mut active = FuturesUnordered::new();
+    for (slot, item) in pending.by_ref().take(count).enumerate() {
+        active.push(transfer_on_worker(item, slot, &progress, opts));
+    }
+    let mut failures = 0;
+    let mut first: Option<(usize, BcmrError)> = None;
+    while let Some((index, slot, result)) = active.next().await {
+        if let Err(error) = result {
+            failures += 1;
+            if first.as_ref().is_none_or(|(previous, _)| index < *previous) {
+                first = Some((index, error));
             }
-
-            prog.finish_worker(slot);
-            pool.lock().push(slot);
-        }));
+        }
+        // Allow active transfers to unwind and discard their private stages.
+        if crate::core::interrupt::check().is_ok() {
+            if let Some(next) = pending.next() {
+                active.push(transfer_on_worker(next, slot, &progress, opts));
+            }
+        }
     }
-
-    for handle in handles {
-        handle.await?;
+    crate::core::interrupt::check()?;
+    match first {
+        None => Ok(()),
+        Some((_, error)) if failures == 1 => Err(error),
+        Some((_, error)) => Err(BcmrError::InvalidInput(format!(
+            "{failures} transfers failed. First error: {error}"
+        ))),
     }
-
-    let errs = errors.lock();
-    if !errs.is_empty() {
-        return Err(BcmrError::InvalidInput(errs.join("; ")));
-    }
-    Ok(())
 }
 
 pub(super) struct DirectoryTransfer {
@@ -226,7 +241,32 @@ fn add_transfer_size(total: &mut u64, size: u64) -> Result<()> {
     Ok(())
 }
 
+fn target_path<'a>(upload: bool, local: &'a Path, remote: &'a RemotePath) -> &'a Path {
+    if upload {
+        Path::new(&remote.path)
+    } else {
+        local
+    }
+}
+
 impl TransferTreePlan {
+    fn validate_targets(
+        &self,
+        upload: bool,
+        rules: crate::core::destination::NameRules,
+    ) -> Result<()> {
+        let dirs = self
+            .directories
+            .iter()
+            .map(|entry| (target_path(upload, &entry.local_path, &entry.remote), true));
+        let files = self
+            .files
+            .iter()
+            .map(|entry| (target_path(upload, &entry.local_path, &entry.remote), false));
+        crate::core::destination::validate_targets(dirs.chain(files), rules)?;
+        Ok(())
+    }
+
     fn new() -> Self {
         Self {
             directories: Vec::new(),
@@ -247,6 +287,7 @@ pub(super) fn collect_upload_plan(
     destination: &RemotePath,
     recursive: bool,
     excludes: &[regex::Regex],
+    can_replace: bool,
 ) -> Result<TransferTreePlan> {
     use crate::core::traversal;
 
@@ -257,6 +298,9 @@ pub(super) fn collect_upload_plan(
     let multi_source = selected.len() > 1;
     let mut plan = TransferTreePlan::new();
     for source in selected {
+        if source.to_str().is_none() {
+            anyhow::bail!("non-UTF-8 source name cannot be transferred over SSH");
+        }
         let remote = resolve_upload_remote(source, destination, multi_source);
         let metadata = source.metadata()?;
         if metadata.is_file() {
@@ -284,8 +328,11 @@ pub(super) fn collect_upload_plan(
                 let metadata = entry.metadata()?;
                 let relative = relative
                     .components()
-                    .map(|component| component.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
+                    .map(|component| component.as_os_str().to_str())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("non-UTF-8 filename cannot be transferred over SSH")
+                    })?
                     .join("/");
                 let target = remote.join(&relative);
                 if metadata.is_dir() {
@@ -313,6 +360,12 @@ pub(super) fn collect_upload_plan(
                 source.display()
             );
         }
+    }
+    if multi_source || can_replace {
+        plan.validate_targets(
+            true,
+            crate::core::destination::NameRules::remote(can_replace),
+        )?;
     }
     Ok(plan)
 }
@@ -366,6 +419,10 @@ pub(super) async fn collect_download_plan(
             }
         }
     }
+    plan.validate_targets(
+        false,
+        crate::core::destination::NameRules::local(destination),
+    )?;
     Ok(plan)
 }
 
@@ -446,13 +503,19 @@ pub async fn handle_remote_copy(
     sources: &[std::path::PathBuf],
     dest: &std::path::Path,
     excludes: &[regex::Regex],
+    selection: Option<&crate::app::move_cleanup::MoveCleanupPlan>,
 ) -> Result<()> {
     let dest_str = dest.to_string_lossy();
     let remote_dest_initial = parse_remote_path(&dest_str);
     let is_upload = remote_dest_initial.is_some();
+    let preparing = if args.should_prompt_for_overwrite() {
+        None
+    } else {
+        ProgressRunner::waiting("Preparing transfer")
+    };
 
     if composite::required(sources, dest).await? {
-        return composite::copy(args, sources, dest, excludes).await;
+        return composite::copy(args, sources, dest, excludes, selection, preparing).await;
     }
 
     if !is_upload {
@@ -511,7 +574,7 @@ pub async fn handle_remote_copy(
     let expanded_remote_dest = parse_remote_path(&expanded_dest_str);
     let dest_buf: PathBuf = if let Some(ref rd) = expanded_remote_dest {
         let needs_dir_probe = !rd.path.ends_with('/') && rd.path != "." && !rd.path.is_empty();
-        if needs_dir_probe && remote::remote_path_is_directory(rd).await {
+        if needs_dir_probe && remote::remote_directory_probe(rd).await? {
             let mut probed = rd.clone();
             probed.path.push('/');
             PathBuf::from(probed.display())
@@ -534,55 +597,43 @@ pub async fn handle_remote_copy(
         }
     }
 
-    preflight::confirm_remote_overwrites(args, sources, dest, excludes).await?;
     crate::core::interrupt::check()?;
     if args.is_no_deref() || matches!(args, Commands::Move { .. }) {
-        return links::handle_link_copy(args, sources, dest, excludes).await;
+        return links::handle_link_copy(args, sources, dest, excludes, selection, preparing).await;
     }
 
-    let compression_mode = CONFIG.scp.compression.to_lowercase();
-    let compress = match compression_mode.as_str() {
+    // Plan exactly once. Both overwrite approval and preflight fallback
+    // refer to this selection, even when the remote tree changes meanwhile.
+    let mut plan = if let Some(rdest) = remote_dest.as_ref() {
+        collect_upload_plan(
+            sources,
+            rdest,
+            args.is_recursive(),
+            excludes,
+            args.can_replace_target(),
+        )?
+    } else {
+        collect_download_plan(sources, dest, args.is_recursive(), excludes).await?
+    };
+    preflight::confirm_remote_overwrites(
+        args,
+        is_upload,
+        &plan.directories,
+        plan.files.iter().map(|file| {
+            (
+                file.local_path.as_path(),
+                &file.remote,
+                endpoint::Kind::File,
+            )
+        }),
+    )
+    .await?;
+    crate::core::interrupt::check()?;
+    // Weight actual, selected bytes rather than the source directory's name.
+    let compress = match CONFIG.scp.compression.to_lowercase().as_str() {
         "force" => true,
         "off" | "never" => false,
-        _ => {
-            if is_upload {
-                let probe: Vec<TransferItem> = sources
-                    .iter()
-                    .filter_map(|s| {
-                        if parse_remote_path(&s.to_string_lossy()).is_some() {
-                            return None;
-                        }
-                        let size = s.metadata().ok()?.len();
-                        Some(TransferItem {
-                            local_path: s.clone(),
-                            remote: RemotePath {
-                                user: None,
-                                host: String::new(),
-                                port: None,
-                                path: String::new(),
-                            },
-                            size,
-                            is_upload: true,
-                        })
-                    })
-                    .collect();
-                should_compress(&probe)
-            } else {
-                let probe: Vec<TransferItem> = sources
-                    .iter()
-                    .filter_map(|s| {
-                        let rp = parse_remote_path(&s.to_string_lossy())?;
-                        Some(TransferItem {
-                            local_path: PathBuf::new(),
-                            remote: rp,
-                            size: 1,
-                            is_upload: false,
-                        })
-                    })
-                    .collect();
-                should_compress(&probe)
-            }
-        }
+        _ => should_compress(&plan.files),
     };
     remote::set_ssh_compression(compress);
 
@@ -593,6 +644,7 @@ pub async fn handle_remote_copy(
         parse_remote_path(&src_str).ok_or_else(|| anyhow::anyhow!("No remote path found"))?
     };
     remote::validate_ssh_connection(&check_target).await?;
+    drop(preparing);
 
     let parallel = args.get_parallel().unwrap_or(CONFIG.scp.parallel_transfers);
     let serve_parallel = parallel.max(1);
@@ -606,48 +658,38 @@ pub async fn handle_remote_copy(
                 .is_some_and(|remote| remote.ssh_target() != ssh_target)
         })
     {
-        return handle_remote_download(args, sources, dest, parallel, excludes).await;
+        return handle_remote_download(args, plan, dest, parallel).await;
     }
-    let serve_result = if let Some(ref rdest) = remote_dest {
-        handle_serve_upload(args, sources, rdest, &ssh_target, excludes, serve_parallel).await
+    let serve_result = if is_upload {
+        handle_serve_upload(args, &mut plan, &ssh_target, serve_parallel).await
     } else {
-        handle_serve_download(args, sources, dest, &ssh_target, excludes, serve_parallel).await
+        handle_serve_download(args, &mut plan, &ssh_target, serve_parallel).await
     };
 
     match serve_result {
         Ok(()) => return Ok(()),
         Err(e) => {
-            let msg = e.to_string();
             if !serve::allows_legacy_fallback(&e) {
                 return Err(e);
             }
-            if msg.contains("--append refused:") || msg.contains("Use -r flag for recursive copy") {
-                return Err(e);
-            }
-            let is_dry_run_redirect = msg.contains("dry-run fallback");
-            let is_resume_redirect = msg.contains("not yet supported, fallback to legacy")
-                || msg.contains("not supported, fallback to legacy");
-            if !is_dry_run_redirect && !is_resume_redirect && CONFIG.transfer.fallback_warning {
-                let sync_caveat = if args.is_sync() && is_upload {
-                    "\n                     bcmr: --sync on legacy uploads is best-effort \
-                     (scp does not guarantee remote fsync)."
-                } else {
-                    ""
-                };
-                eprintln!(
-                    "\nbcmr: serve fast path unavailable ({msg}).\n\
-                     bcmr: falling back to legacy SSH (per-file shell \
-                     workers) — slower by ~5-10× on many-file batches.\n\
-                     bcmr: set `transfer.fallback_warning = false` in \
-                     ~/.config/bcmr/config.toml to silence this.{sync_caveat}"
+            if !args.is_dry_run() && !serve::unsupported_operation(&e) {
+                if args.is_sync() && is_upload {
+                    return Err(e.context("--sync requires native serve publication. Legacy SSH cannot guarantee remote durability"));
+                }
+                report_fallback(
+                    args,
+                    "serve_unavailable",
+                    "Remote serve unavailable. Using SSH shell transfers.",
                 );
+            } else if !args.is_dry_run() {
+                crate::ui::operation::record_fallback("serve_operation_unsupported");
             }
         }
     }
 
     if let Some(ref rdest) = remote_dest {
-        handle_remote_upload(args, sources, rdest, parallel, excludes).await
+        handle_remote_upload(args, plan, rdest, parallel).await
     } else {
-        handle_remote_download(args, sources, dest, parallel, excludes).await
+        handle_remote_download(args, plan, dest, parallel).await
     }
 }

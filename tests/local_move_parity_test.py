@@ -149,7 +149,7 @@ class LocalMoveParityTests(unittest.TestCase):
             self.skipTest("requires a test-support binary")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(source.read_text(), "source bytes")
-        self.assertEqual(destination.read_bytes(), b"concurrent target")
+        self.assertEqual(destination.read_bytes(), b"racing destination must survive")
 
     # Existing target trees merge independently of same/cross-filesystem rename.
     def test_existing_directory_tree_merges_and_preserves_unrelated_entries(self):

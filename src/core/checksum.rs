@@ -3,50 +3,31 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-const BUFFER_SIZE: usize = 4 * 1024 * 1024;
-
 pub fn bytes_to_hex(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
 pub fn calculate_hash(path: &Path) -> io::Result<String> {
-    calculate_hash_file(File::open(path)?)
+    let (file, _) = crate::core::io::open_regular_source(path)?;
+    calculate_hash_file(file)
 }
 
 pub fn calculate_hash_file(mut file: File) -> io::Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Hasher::new();
-    let mut buffer = vec![0; BUFFER_SIZE];
-
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-
+    hasher.update_reader(file)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
 pub fn calculate_partial_hash(path: &Path, limit: u64) -> io::Result<String> {
-    calculate_partial_hash_file(File::open(path)?, limit)
+    let (file, _) = crate::core::io::open_regular_source(path)?;
+    calculate_partial_hash_file(file, limit)
 }
 
 pub fn calculate_partial_hash_file(mut file: File, limit: u64) -> io::Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut reader = file.take(limit);
     let mut hasher = Hasher::new();
-    let mut buffer = vec![0; BUFFER_SIZE];
-
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-
+    hasher.update_reader(file.take(limit))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 

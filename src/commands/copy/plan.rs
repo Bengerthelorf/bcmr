@@ -5,15 +5,17 @@ use crate::ui::display::{print_dry_run, ActionType};
 
 use std::path::{Path, PathBuf};
 
-use super::overwrite::{determine_dry_run_action, FileToOverwrite};
+use super::overwrite::{determine_dry_run_action, OverwriteApproval};
 
 #[cfg_attr(test, derive(Debug))]
 pub enum PlanEntry {
     CreateDir {
         src: PathBuf,
         dst: PathBuf,
+        permissions: std::fs::Permissions,
     },
     CopyFile {
+        size: u64,
         src: PathBuf,
         dst: PathBuf,
     },
@@ -23,6 +25,29 @@ pub enum PlanEntry {
         target: PathBuf,
         kind: SymlinkKind,
     },
+}
+
+impl PlanEntry {
+    fn source(&self) -> (&Path, bool) {
+        match self {
+            Self::Symlink { src, .. } => (src, true),
+            Self::CreateDir { src, .. } | Self::CopyFile { src, .. } => (src, false),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Self::CopyFile { size, .. } => *size,
+            _ => 0,
+        }
+    }
+
+    fn target(&self) -> (&Path, bool) {
+        match self {
+            Self::CreateDir { dst, .. } => (dst, true),
+            Self::CopyFile { dst, .. } | Self::Symlink { dst, .. } => (dst, false),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,21 +95,42 @@ pub(crate) fn windows_symlink_kind_from_attributes(attributes: u32) -> SymlinkKi
 pub struct CopyPlan {
     pub entries: Vec<PlanEntry>,
     pub total_size: u64,
-    pub overwrites: Vec<FileToOverwrite>,
+    pub source_sizes: Vec<u64>,
+}
+
+impl CopyPlan {
+    pub(crate) fn confirm_overwrites(&self) -> anyhow::Result<OverwriteApproval> {
+        let sources = super::SelectedSources::capture(self.entries.iter().map(PlanEntry::source))?;
+        let approval = OverwriteApproval::confirm(self.entries.iter().map(PlanEntry::target))?;
+        sources.check()?;
+        Ok(approval)
+    }
+
+    pub fn has_regular_files(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry, PlanEntry::CopyFile { .. }))
+    }
 }
 
 pub(crate) fn is_dst_self_or_under_src(src: &Path, dst: &Path) -> std::io::Result<bool> {
     let src_canon = src.canonicalize()?;
-    let mut probe = dst.to_path_buf();
-    while !probe.exists() {
-        if !probe.pop() {
-            return Ok(false);
+    // Start from an absolute path. Popping the only component of a relative
+    // destination would otherwise lose the current directory as an ancestor.
+    let mut probe = std::path::absolute(dst)?;
+    loop {
+        match probe.canonicalize() {
+            Ok(ancestor) => return Ok(ancestor.starts_with(&src_canon)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Only strip a missing, named child. A dangling link or a
+                // missing/../ component must not bypass the containment check.
+                if probe.file_name().is_none() || probe.symlink_metadata().is_ok() || !probe.pop() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
         }
     }
-    // probe was produced by popping components from dst, so it's a lexical prefix.
-    let suffix = dst.strip_prefix(&probe).unwrap();
-    let dst_canon = probe.canonicalize()?.join(suffix);
-    Ok(dst_canon == src_canon || dst_canon.starts_with(&src_canon))
 }
 
 pub(crate) fn refuse_same_file_copy(
@@ -98,32 +144,7 @@ pub(crate) fn refuse_same_file_copy(
     let same_entry = crate::core::move_file::same_entry(src, dst)?;
     // Compare metadata without opening special destinations such as FIFOs.
     // A normal forced copy may safely replace their directory entry.
-    let same_referent = if preserve_link {
-        false
-    } else {
-        match (src.metadata(), dst.metadata()) {
-            (Ok(source), Ok(destination)) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    source.dev() == destination.dev() && source.ino() == destination.ino()
-                }
-                #[cfg(not(unix))]
-                {
-                    source.is_file()
-                        && destination.is_file()
-                        && match (
-                            same_file::Handle::from_path(src),
-                            same_file::Handle::from_path(dst),
-                        ) {
-                            (Ok(source), Ok(destination)) => source == destination,
-                            _ => false,
-                        }
-                }
-            }
-            _ => false,
-        }
-    };
+    let same_referent = !preserve_link && crate::core::move_file::same_referent(src, dst);
     if same_entry || same_referent {
         return Err(BcmrError::InvalidInput(format!(
             "cannot copy '{}' onto the same file '{}'",
@@ -144,15 +165,32 @@ pub(crate) fn copies_directory_contents(src: &Path) -> bool {
         == Some(b".")
 }
 
+#[derive(Default)]
+struct ScanOptions {
+    exact_destination: bool,
+    inventory: Option<traversal::LocalInventory>,
+}
+
 pub(super) fn scan_sources(
     sources: &[PathBuf],
     dst: &Path,
     recursive: bool,
     no_deref: bool,
     excludes: &[regex::Regex],
-    on_entry: impl FnMut(PlanEntry, u64) -> std::result::Result<(), BcmrError>,
+    mut on_entry: impl FnMut(PlanEntry, u64) -> std::result::Result<(), BcmrError>,
 ) -> std::result::Result<(), BcmrError> {
-    scan_sources_into(sources, dst, recursive, no_deref, excludes, false, on_entry)
+    scan_sources_into(
+        sources,
+        dst,
+        recursive,
+        no_deref,
+        excludes,
+        ScanOptions::default(),
+        |_, entry| {
+            let size = entry.size();
+            on_entry(entry, size)
+        },
+    )
 }
 
 fn scan_sources_into(
@@ -161,35 +199,39 @@ fn scan_sources_into(
     recursive: bool,
     no_deref: bool,
     excludes: &[regex::Regex],
-    exact_destination: bool,
-    mut on_entry: impl FnMut(PlanEntry, u64) -> std::result::Result<(), BcmrError>,
+    options: ScanOptions,
+    mut on_entry: impl FnMut(usize, PlanEntry) -> std::result::Result<(), BcmrError>,
 ) -> std::result::Result<(), BcmrError> {
-    let dst_is_dir = !exact_destination && crate::core::destination::local_is_directory(dst)?;
-    let mut emit_entry = |entry, size| {
-        match &entry {
-            PlanEntry::CopyFile { src, dst } => refuse_same_file_copy(src, dst, false)?,
-            PlanEntry::Symlink { src, dst, .. } => refuse_same_file_copy(src, dst, true)?,
-            PlanEntry::CreateDir { .. } => {}
-        }
-        on_entry(entry, size)
-    };
-
-    for src in sources {
+    let dst_is_dir =
+        !options.exact_destination && crate::core::destination::local_is_directory(dst)?;
+    for (index, src) in sources.iter().enumerate() {
+        crate::core::interrupt::check()?;
+        let mut emit_entry = |entry| {
+            match &entry {
+                PlanEntry::CopyFile { src, dst, .. } => refuse_same_file_copy(src, dst, false)?,
+                PlanEntry::Symlink { src, dst, .. } => refuse_same_file_copy(src, dst, true)?,
+                PlanEntry::CreateDir { dst, .. } => {
+                    crate::core::destination::validate_merge_directory(dst)?;
+                }
+            }
+            on_entry(index, entry)
+        };
         if traversal::is_copy_excluded(src, src, excludes) {
             continue;
         }
 
-        let source_entry_metadata = if no_deref {
-            symlink_entry_metadata(src)?
+        let source = if no_deref {
+            src.symlink_metadata()
         } else {
-            None
+            src.metadata()
         };
-        if let Some(metadata) = source_entry_metadata
-            .as_ref()
-            .filter(|metadata| metadata.file_type().is_symlink())
-        {
+        let source = source.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => BcmrError::SourceNotFound(src.clone()),
+            _ => error.into(),
+        })?;
+        if no_deref && source.is_symlink() {
             let target = std::fs::read_link(src).map_err(BcmrError::Io)?;
-            let kind = scanned_symlink_kind(src, metadata);
+            let kind = scanned_symlink_kind(src, &source);
             let dst_path = if dst_is_dir {
                 dst.join(
                     src.file_name()
@@ -198,19 +240,16 @@ fn scan_sources_into(
             } else {
                 dst.to_path_buf()
             };
-            emit_entry(
-                PlanEntry::Symlink {
-                    src: src.clone(),
-                    dst: dst_path,
-                    target,
-                    kind,
-                },
-                0,
-            )?;
+            emit_entry(PlanEntry::Symlink {
+                src: src.clone(),
+                dst: dst_path,
+                target,
+                kind,
+            })?;
             continue;
         }
 
-        if src.is_file() {
+        if source.is_file() {
             let dst_path = if dst_is_dir {
                 dst.join(
                     src.file_name()
@@ -220,15 +259,13 @@ fn scan_sources_into(
                 dst.to_path_buf()
             };
 
-            let size = src.metadata()?.len();
-            emit_entry(
-                PlanEntry::CopyFile {
-                    src: src.clone(),
-                    dst: dst_path,
-                },
+            let size = source.len();
+            emit_entry(PlanEntry::CopyFile {
                 size,
-            )?;
-        } else if recursive && src.is_dir() {
+                src: src.clone(),
+                dst: dst_path,
+            })?;
+        } else if recursive && source.is_dir() {
             let src_name = if copies_directory_contents(src) {
                 None
             } else {
@@ -250,56 +287,56 @@ fn scan_sources_into(
                 )));
             }
 
-            emit_entry(
-                PlanEntry::CreateDir {
-                    src: src.clone(),
-                    dst: new_dst.clone(),
-                },
-                0,
-            )?;
+            emit_entry(PlanEntry::CreateDir {
+                src: src.clone(),
+                dst: new_dst.clone(),
+                permissions: source.permissions(),
+            })?;
 
-            for entry in traversal::copy_walk(src, true, 1, no_deref, excludes) {
+            for entry in traversal::transfer_walk(
+                src,
+                true,
+                true,
+                no_deref,
+                excludes,
+                options.inventory.as_ref(),
+            ) {
+                crate::core::interrupt::check()?;
                 let entry = entry?;
                 let path = entry.path();
                 let relative = path.strip_prefix(src)?;
                 let target = new_dst.join(relative);
 
-                let entry_metadata = if no_deref {
-                    symlink_entry_metadata(path)?
-                } else {
-                    None
-                };
-                if let Some(metadata) = entry_metadata
-                    .as_ref()
-                    .filter(|metadata| metadata.file_type().is_symlink())
-                {
+                // One metadata lookup supplies both type and length. Reject
+                // a changed file type rather than silently losing a subtree.
+                let metadata = entry.metadata()?;
+                if entry.file_type() != metadata.file_type() {
+                    return Err(BcmrError::InvalidInput(format!(
+                        "source type changed during scan: '{}'",
+                        path.display()
+                    )));
+                }
+                if no_deref && metadata.is_symlink() {
                     let link_target = std::fs::read_link(path).map_err(BcmrError::Io)?;
-                    emit_entry(
-                        PlanEntry::Symlink {
-                            src: path.to_path_buf(),
-                            dst: target,
-                            target: link_target,
-                            kind: scanned_symlink_kind(path, metadata),
-                        },
-                        0,
-                    )?;
-                } else if path.is_dir() {
-                    emit_entry(
-                        PlanEntry::CreateDir {
-                            src: path.to_path_buf(),
-                            dst: target,
-                        },
-                        0,
-                    )?;
-                } else if path.is_file() {
-                    let size = entry.metadata()?.len();
-                    emit_entry(
-                        PlanEntry::CopyFile {
-                            src: path.to_path_buf(),
-                            dst: target,
-                        },
+                    emit_entry(PlanEntry::Symlink {
+                        src: path.to_path_buf(),
+                        dst: target,
+                        target: link_target,
+                        kind: scanned_symlink_kind(path, &metadata),
+                    })?;
+                } else if metadata.is_dir() {
+                    emit_entry(PlanEntry::CreateDir {
+                        src: path.to_path_buf(),
+                        dst: target,
+                        permissions: metadata.permissions(),
+                    })?;
+                } else if metadata.is_file() {
+                    let size = metadata.len();
+                    emit_entry(PlanEntry::CopyFile {
                         size,
-                    )?;
+                        src: path.to_path_buf(),
+                        dst: target,
+                    })?;
                 } else {
                     return Err(BcmrError::InvalidInput(format!(
                         "unsupported source entry '{}'",
@@ -307,13 +344,16 @@ fn scan_sources_into(
                     )));
                 }
             }
-        } else if src.is_dir() {
+        } else if source.is_dir() {
             return Err(BcmrError::InvalidInput(format!(
                 "Source '{}' is a directory. Use -r flag for recursive copy.",
                 src.display()
             )));
         } else {
-            return Err(BcmrError::SourceNotFound(src.clone()));
+            return Err(BcmrError::InvalidInput(format!(
+                "unsupported source entry '{}'",
+                src.display()
+            )));
         }
     }
 
@@ -326,11 +366,11 @@ fn plan_copy_sync(
     recursive: bool,
     no_deref: bool,
     excludes: Vec<regex::Regex>,
-    exact_destination: bool,
+    options: ScanOptions,
 ) -> std::result::Result<CopyPlan, BcmrError> {
     let mut entries = Vec::new();
     let mut total_size = 0u64;
-    let mut overwrites = Vec::new();
+    let mut source_sizes = vec![0u64; sources.len()];
 
     scan_sources_into(
         &sources,
@@ -338,33 +378,27 @@ fn plan_copy_sync(
         recursive,
         no_deref,
         &excludes,
-        exact_destination,
-        |entry, size| {
-            total_size += size;
+        options,
+        |index, entry| {
+            let size = entry.size();
+            total_size = total_size.checked_add(size).ok_or_else(|| {
+                BcmrError::InvalidInput("selected source size exceeds u64".into())
+            })?;
 
-            let target = match &entry {
-                PlanEntry::CopyFile { dst, .. } if dst.exists() => Some((dst.clone(), false)),
-                PlanEntry::CopyFile { .. } => None,
-                PlanEntry::Symlink { dst, .. } if symlink_entry_metadata(dst)?.is_some() => {
-                    Some((dst.clone(), false))
-                }
-                PlanEntry::Symlink { .. } => None,
-                PlanEntry::CreateDir { dst, .. } if dst.exists() => Some((dst.clone(), true)),
-                PlanEntry::CreateDir { .. } => None,
-            };
-            if let Some((path, is_dir)) = target {
-                overwrites.push(FileToOverwrite { path, is_dir });
-            }
-
+            source_sizes[index] += size;
             entries.push(entry);
             Ok(())
         },
     )?;
 
+    if entries.len() > 1 {
+        let rules = crate::core::destination::NameRules::local(&dst);
+        crate::core::destination::validate_targets(entries.iter().map(PlanEntry::target), rules)?;
+    }
     Ok(CopyPlan {
         entries,
         total_size,
-        overwrites,
+        source_sizes,
     })
 }
 
@@ -374,12 +408,23 @@ pub async fn plan_copy(
     recursive: bool,
     no_deref: bool,
     excludes: &[regex::Regex],
+    inventory: Option<traversal::LocalInventory>,
 ) -> std::result::Result<CopyPlan, BcmrError> {
     let sources = sources.to_vec();
     let dst = dst.to_path_buf();
     let excludes = excludes.to_vec();
     tokio::task::spawn_blocking(move || {
-        plan_copy_sync(sources, dst, recursive, no_deref, excludes, false)
+        plan_copy_sync(
+            sources,
+            dst,
+            recursive,
+            no_deref,
+            excludes,
+            ScanOptions {
+                exact_destination: false,
+                inventory,
+            },
+        )
     })
     .await?
 }
@@ -392,31 +437,57 @@ pub async fn plan_copy_exact(
     recursive: bool,
     no_deref: bool,
     excludes: &[regex::Regex],
+    inventory: Option<traversal::LocalInventory>,
 ) -> std::result::Result<CopyPlan, BcmrError> {
     let sources = vec![source.to_path_buf()];
     let dst = final_dst.to_path_buf();
     let excludes = excludes.to_vec();
     tokio::task::spawn_blocking(move || {
-        plan_copy_sync(sources, dst, recursive, no_deref, excludes, true)
+        plan_copy_sync(
+            sources,
+            dst,
+            recursive,
+            no_deref,
+            excludes,
+            ScanOptions {
+                exact_destination: true,
+                inventory,
+            },
+        )
     })
     .await?
 }
 
 pub fn dry_run_plan(plan: &CopyPlan, cli: &Commands) -> std::result::Result<(), BcmrError> {
+    use crate::ui::utils::terminal_path;
     for entry in &plan.entries {
         match entry {
-            PlanEntry::CreateDir { src, dst } => {
-                if !dst.exists() {
+            PlanEntry::CreateDir { src, dst, .. } => {
+                if !dst.try_exists()? {
+                    if crate::config::is_json_mode() {
+                        crate::ui::json::emit_path_plan("add", src, Some(dst), "directory", None)?;
+                        continue;
+                    }
                     print_dry_run(
                         ActionType::Add,
-                        &src.to_string_lossy(),
-                        Some(&format!("(DIR) -> {}", dst.display())),
-                    );
+                        &terminal_path(src),
+                        Some(&format!("(DIR) -> {}", terminal_path(dst))),
+                    )?;
                 }
             }
-            PlanEntry::CopyFile { src, dst } => {
+            PlanEntry::CopyFile { src, dst, size } => {
                 let action = determine_dry_run_action(src, dst, cli)?;
-                print_dry_run(action, &src.to_string_lossy(), Some(&dst.to_string_lossy()));
+                if crate::config::is_json_mode() {
+                    crate::ui::json::emit_path_plan(
+                        &action.to_string().to_ascii_lowercase(),
+                        src,
+                        Some(dst),
+                        "file",
+                        Some(*size),
+                    )?;
+                } else {
+                    print_dry_run(action, &terminal_path(src), Some(&terminal_path(dst)))?;
+                }
             }
             PlanEntry::Symlink {
                 src,
@@ -430,15 +501,25 @@ pub fn dry_run_plan(plan: &CopyPlan, cli: &Commands) -> std::result::Result<(), 
                 } else {
                     ActionType::Add
                 };
+                if crate::config::is_json_mode() {
+                    crate::ui::json::emit_path_plan(
+                        &action.to_string().to_ascii_lowercase(),
+                        src,
+                        Some(dst),
+                        "symlink",
+                        None,
+                    )?;
+                    continue;
+                }
                 print_dry_run(
                     action,
-                    &src.to_string_lossy(),
+                    &terminal_path(src),
                     Some(&format!(
                         "(SYMLINK -> {}) -> {}",
-                        target.display(),
-                        dst.display()
+                        terminal_path(target),
+                        terminal_path(dst)
                     )),
-                );
+                )?;
             }
         }
     }

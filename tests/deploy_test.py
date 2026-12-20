@@ -9,6 +9,7 @@ network access, passwords, root privileges or changes outside the fixture.
 
 import errno
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -66,6 +67,9 @@ if tool in ('ssh', 'sftp'):
     if host not in config['hosts']:
         sys.exit('unknown fixture host: ' + host)
     details = config['hosts'][host]
+    if details.get('oversized'):
+        sys.stdout.buffer.write(b'x' * (1024 * 1024 + 1))
+        sys.exit(0)
     if details.get('unreachable'):
         sys.exit('fixture connection refused')
     home = Path(details['home'])
@@ -84,8 +88,7 @@ if tool in ('ssh', 'sftp'):
             if details.get('sftp_failure'):
                 destination.write_bytes(b'fixture partial transfer\n')
                 sys.exit('fixture SFTP transfer failed after writing partial data')
-            # A broken remote executable must be detected by post-install
-            # verification, even when the file transfer reports success.
+            # Exercise a transfer that falsely reports success with other bytes.
             source = details.get('replacement_upload', source)
             shutil.copyfile(source, destination)
         sys.exit(0)
@@ -108,7 +111,8 @@ elif tool == 'curl':
     # connection or production download implementation is involved here.
     if host and details.get('http_failure'):
         sys.exit('fixture remote HTTP download failed')
-    archive = Path(config['archive'])
+    is_manifest = any(a.endswith('/sha256sums.txt') for a in args)
+    archive = Path(config['manifest' if is_manifest else 'archive'])
     if '-o' in args:
         shutil.copyfile(archive, args[args.index('-o') + 1])
     else:
@@ -163,7 +167,12 @@ class DeployTests(unittest.TestCase):
             stream.addfile(member, io.BytesIO(executable))
         self.log = self.root / "calls.jsonl"
         self.config_path = self.root / "fixture.json"
-        self.config = {"hosts": {}, "log": str(self.log), "archive": str(archive)}
+        manifest = self.root / "sha256sums.txt"
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        manifest.write_text("".join(f"{digest}  bcmr-{platform}.tar.gz\n"
+                                    for platform in ("x86_64-linux", "aarch64-macos")))
+        self.config = {"hosts": {}, "log": str(self.log), "archive": str(archive),
+                       "manifest": str(manifest)}
         config = self.root / "empty.toml"
         config.write_text("")
         self.local_tmp = self.root / "local-tmp"
@@ -332,30 +341,80 @@ class DeployTests(unittest.TestCase):
         self.assertRegex(result.stderr.lower(), r"not.*(?:on.*path|found)|path.*(?:missing|absent|none)")
         self.assert_summary(result, installed=1)
 
-    def test_post_install_wrong_version_is_a_failure(self):
-        home = self.host("wrong")
+    def test_wrong_upload_never_replaces_the_selected_binary(self):
+        home = self.host("wrong", selected="0.1.0")
         replacement = self.put_version(self.root / "wrong-upload", "99.99.99")
         self.config["hosts"]["wrong"]["replacement_upload"] = str(replacement)
         result = self.invoke("wrong")
         self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assert_version(home / ".local/bin/bcmr", "99.99.99")
-        self.assertIn("99.99.99", result.stderr)
-        self.assertIn(self.version, result.stderr)
+        self.assert_version(home / ".local/bin/bcmr", "0.1.0")
+        self.assertIn("SHA-256 mismatch", result.stderr)
         self.assertIn("wrong", result.stderr)
         self.assert_summary(result, failed=1)
+        self.assertEqual(list((home / ".local/bin").glob(".bcmr.install.*")), [])
 
-    def test_post_install_current_version_stdout_with_failed_exit_is_a_failure(self):
+    def test_broken_upload_is_not_executed_even_if_it_would_print_the_expected_version(self):
         home = self.host("broken-upload")
-        replacement = self.put_version(self.root / "broken-version-upload", self.version)
-        replacement.write_text(self.version_script(self.version) + "exit 42\n")
+        replacement = self.root / "broken-version-upload"
+        replacement.write_text("#!/bin/sh\ntouch executed\n" + self.version_script(self.version) + "exit 42\n")
         self.config["hosts"]["broken-upload"]["replacement_upload"] = str(replacement)
         result = self.invoke("broken-upload")
         self.assertNotEqual(result.returncode, 0, result.stderr)
-        installed = subprocess.run([str(home / ".local/bin/bcmr"), "--version"],
-                                   capture_output=True, text=True, timeout=10)
-        self.assertEqual(installed.stdout.strip(), "bcmr " + self.version)
-        self.assertEqual(installed.returncode, 42)
+        self.assertFalse((home / ".local/bin/bcmr").exists())
+        self.assertFalse((home / "executed").exists())
+        self.assertIn("SHA-256 mismatch", result.stderr)
         self.assert_summary(result, failed=1)
+
+    def test_release_checksum_mismatch_preserves_old_binary_on_both_download_routes(self):
+        remote_os = "Linux x86_64" if platform.system() != "Linux" else "Darwin arm64"
+        with open(self.config["archive"], "ab") as stream:
+            stream.write(b"extra bytes after the tar stream")
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                host = "tampered-" + str(fallback)
+                home = self.host(host, selected="0.1.0", uname=remote_os)
+                self.config["hosts"][host]["http_failure"] = fallback
+                result = self.invoke(host)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertIn("SHA-256 mismatch", result.stderr)
+                self.assert_version(home / ".local/bin/bcmr", "0.1.0")
+                self.assertEqual(list((home / "tmp").iterdir()), [])
+                self.assertEqual(list(self.local_tmp.iterdir()), [])
+                if not fallback:
+                    self.assertFalse(any(r.get("host") is None for r in self.calls("curl")),
+                                     "a checksum failure must not silently select another source")
+
+    def test_verified_archive_with_wrong_version_fails_before_publication(self):
+        remote_os = "Linux x86_64" if platform.system() != "Linux" else "Darwin arm64"
+        home = self.host("other", selected="0.1.0", uname=remote_os)
+        path = Path(self.config["archive"])
+        data = self.version_script("1.2.3-unexpected").encode()
+        with tarfile.open(path, "w:gz") as archive:
+            info = tarfile.TarInfo("bcmr")
+            info.mode, info.size = 0o755, len(data)
+            archive.addfile(info, io.BytesIO(data))
+        asset = "x86_64-linux" if remote_os.startswith("Linux") else "aarch64-macos"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        Path(self.config["manifest"]).write_text(f"{digest}  bcmr-{asset}.tar.gz\n")
+        result = self.invoke("other")
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("candidate failed --version", result.stderr)
+        self.assert_version(home / ".local/bin/bcmr", "0.1.0")
+        self.assertEqual(list((home / ".local/bin").glob(".bcmr.install.*")), [])
+
+    def test_json_mixed_deploy_has_one_report_and_no_unsolicited_stderr(self):
+        self.host("current", selected=self.version)
+        self.host("good")
+        self.host("failed")
+        self.config["hosts"]["failed"]["sftp_failure"] = True
+        result = self.invoke("--json", "current", "failed", "good")
+        self.assertEqual(result.returncode, 2, result)
+        self.assertEqual(result.stderr, "")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["command"], "deploy")
+        self.assertEqual(report["status"], "error")
+        self.assertEqual([report[k] for k in ("installed", "skipped", "failed")], [1, 1, 1])
+        self.assertEqual([t["status"] for t in report["targets"]], ["skipped", "error", "installed"])
 
     def test_hosts_are_independent_and_continue_after_platform_failure(self):
         first = self.host("first")
@@ -415,7 +474,10 @@ class DeployTests(unittest.TestCase):
         asset = "bcmr-x86_64-linux.tar.gz" if cross_uname.startswith("Linux") else "bcmr-aarch64-macos.tar.gz"
         for row in downloads:
             url = next((arg for arg in row["args"] if arg.startswith("https://")), "")
-            self.assertIn("/releases/download/v" + self.version + "/" + asset, url)
+            expected = "/releases/download/v" + self.version + "/"
+            self.assertTrue(url.endswith(expected + asset) or url.endswith(expected + "sha256sums.txt"), url)
+            self.assertIn("--proto", row["args"])
+            self.assertIn("--proto-redir", row["args"])
             self.assertNotIn("/latest/", url)
         self.assertEqual(list((home / "tmp").iterdir()), [], "remote staging/extraction must be cleaned")
         self.assertEqual(list(self.local_tmp.iterdir()), [], "local fallback download/extraction must be cleaned")
@@ -490,6 +552,20 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_version(selected)
         self.assert_summary(result, installed=1)
+
+    def test_oversized_host_response_stops_deployment_and_diagnostics(self):
+        self.host("noisy")
+        self.config["hosts"]["noisy"]["oversized"] = True
+        deploy = self.invoke("--json", "noisy")
+        doctor = subprocess.run([str(BCMR), "doctor", "--json", "noisy"],
+                                env=self.env, text=True, capture_output=True, timeout=25)
+        for result in (deploy, doctor):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, "")
+            self.assertLess(len(result.stdout), 16384)
+            self.assertIn("exceeds 1 MiB", result.stdout)
+            json.loads(result.stdout)
+        self.assertEqual(self.calls("sftp"), [])
 
     def test_option_like_ssh_target_is_rejected_before_transport(self):
         result = self.invoke("--", "-oProxyCommand=touch INJECTED")

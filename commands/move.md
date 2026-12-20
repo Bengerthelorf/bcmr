@@ -19,12 +19,14 @@ flags:
   - { f: "-V, --verify",        t: bool,                 d: "false",      x: "verify the copy phase; same-device renames do not need a copy phase" }
   - { f: "-C, --resume",        t: bool,                 d: "false",      x: "resume interrupted move (cross-device only)" }
   - { f: "-s, --strict",        t: bool,                 d: "false",      x: "strict hash-verified resume" }
-  - { f: "-a, --append",        t: bool,                 d: "false",      x: "append mode for cross-device" }
-  - { f: "--sync",              t: bool,                 d: "false",      x: "fsync after (cross-device only)" }
-  - { f: "-j, --jobs <N>",      t: int,                  d: "min(CPU,8)", x: "max concurrent copies on fallback" }
+  - { f: "-a, --append",        t: bool,                 d: "false",      x: "verify existing data before allowing source cleanup" }
+  - { f: "--sync",              t: bool,                 d: "false",      x: "require durable publication where supported" }
+  - { f: "-j, --jobs <N>",      t: int,                  d: "min(CPU,8)", x: "local fallback file workers, 1–128" }
+  - { f: "--bandwidth-limit <RATE>", t: str,                 d: "unlimited", x: "share one payload limit across workers and targets, e.g. 10MiB/s" }
+  - { f: "--remote-backend",    t: "auto|ssh|sftp",         d: "auto",      x: "choose the SSH command or SFTP subsystem backend" }
   - { f: "--compress",          t: "auto|zstd|lz4|none", d: "auto",       x: "wire compression for remote moves" }
-  - { f: "--fast",              t: bool,                 d: "false",      x: "remote only: skip server-side blake3 on copy phase" }
-  - { f: "--direct",            t: "ssh|direct",         d: "ssh",        x: "remote data plane: ssh stream or direct TCP with AES-256-GCM" }
+  - { f: "--fast",              t: bool,                 d: "false",      x: "request a fast remote GET on supported routes, -V takes precedence" }
+  - { f: "--direct",            t: "ssh|direct",         d: "ssh",        x: "link-preserving remote moves require SSH" }
   - { f: "--progress",          t: "auto|tui|inline|plain|off", d: "auto",  x: "choose the progress display" }
   - { f: "-q, --quiet",         t: bool,                 d: "false",      x: "suppress progress UI; errors only" }
   - { f: "--json",              t: bool,                 d: "false",      x: "emit NDJSON events and a terminal result; remain in foreground" }
@@ -36,13 +38,27 @@ example:
   - "complete · 1 path moved"
 ---
 
-Same-device moves use `rename(2)` and complete instantly. Cross-device
-moves fall back to copy + delete with progress tracking and all the
-integrity guarantees of `bcmr copy`.
+A same-filesystem move can use a native rename. A rename moves no payload
+bytes and does not claim a BLAKE3 readback. Copy-based moves can verify data
+with `-V`. On an existing regular file, `move --append` checks retained bytes
+even with `-f` and without `-V`. A mismatch preserves both files. Before
+unlinking a copied local source, bcmr also re-reads the quarantined file and
+checks each delivery. Account for these reads on slower media. A move that
+mixes verified copies with native renames omits the aggregate `verified` field.
 
-Use `-r` for directories. `--json` selects structured output; add
-`--background` to submit a job instead of waiting for completion.
+Use `-r` for directories. Specify a named source. Root paths, dot operands
+and bare remote home shorthands are refused. Source collisions are rejected
+even with `-f`. Remote moves preserve links and do not support explicit direct
+TCP on the link-preserving route.
 
+`--json` reports a target event for each completed `--to` attempt. The final
+result includes cleanup. Delivery to every target can succeed and cleanup can
+still fail. Local copy-based moves record the entries they publish and
+recheck them before removing the sources. Unix checks include device, inode
+and change time for files. An external writer can still race the last check.
+Keep both trees stable until the final result. See
+[name collisions](../docs/local-remote-semantics.md#name-collisions).
+Add `--background` to submit work and follow it with `status`.
 
 ## Source stars
 

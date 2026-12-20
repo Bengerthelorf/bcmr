@@ -145,6 +145,11 @@ bmv -<TAB>   → --recursive --preserve --force --verify ...
 ```
 :::
 
+Tab completion returns one candidate per line. SSH listings use NUL-separated
+names. In `host:path` mode the shell omits names containing terminal controls
+or line breaks. For valid UTF-8 names, `scp://` URI completion can represent
+those bytes with percent encoding. The files themselves are unchanged.
+
 Remote completion normally stays quiet when a host is unavailable. To inspect a failure, run the hidden completion command directly, or enable diagnostics for Tab completion:
 
 ```bash

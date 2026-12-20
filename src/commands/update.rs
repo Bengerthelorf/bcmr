@@ -57,6 +57,7 @@ pub fn run(check_only: bool) -> Result<()> {
             let mut result = serde_json::json!({
                 "type": "result",
                 "status": "success",
+                "schema_version":crate::ui::json::SCHEMA_VERSION, "command":"update",
                 "operation": "update_check",
                 "current_version": current,
                 "latest_version": latest,
@@ -66,7 +67,7 @@ pub fn run(check_only: bool) -> Result<()> {
                 result["installation_method"] = serde_json::json!("homebrew");
                 result["update_command"] = serde_json::json!(installation.upgrade_command);
             }
-            println!("{result}");
+            crate::ui::json::write_line(&result)?;
             crate::config::mark_json_terminal_emitted();
         } else {
             println!("Current version: {}", current);
@@ -101,6 +102,9 @@ pub fn run(check_only: bool) -> Result<()> {
         .repo_owner("Bengerthelorf")
         .repo_name("bcmr")
         .bin_name("bcmr")
+        // Require the release workflow's manifest even when the hosting
+        // service omits its optional per-asset digest.
+        .checksum_from_asset("sha256sums.txt")
         .target(platform_target()?)
         .show_output(!json)
         .show_download_progress(!json)
@@ -113,12 +117,13 @@ pub fn run(check_only: bool) -> Result<()> {
         let result = serde_json::json!({
             "type": "result",
             "status": "success",
+            "schema_version":crate::ui::json::SCHEMA_VERSION, "command":"update",
             "operation": "update",
             "previous_version": current,
             "current_version": status.version(),
             "updated": status.is_updated(),
         });
-        println!("{result}");
+        crate::ui::json::write_line(&result)?;
         crate::config::mark_json_terminal_emitted();
     } else if status.is_updated() {
         println!("Updated to version {}!", status.version());

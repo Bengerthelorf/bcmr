@@ -1,13 +1,13 @@
 use super::{
-    collect_download_plan, collect_upload_plan, preserve_directories, progress_mode,
-    transfer_options_from_cli, TransferItem, STRIPING_MIN_FILE_SIZE,
+    preserve_directories, progress_mode, transfer_data, transfer_options_from_cli, TransferItem,
+    TransferTreePlan, STRIPING_MIN_FILE_SIZE,
 };
 use crate::cli::Commands;
 use crate::core::checksum::bytes_to_hex;
 use crate::core::file_metadata::PortableFileMetadata;
 use crate::core::remote::staged_upload::StagedUpload;
-use crate::core::remote::{check_resume_state, RemotePath, ResumeDecision};
-use crate::core::serve_client::{FileTransfer, ServeClientPool};
+use crate::core::remote::{check_resume_state, ResumeDecision};
+use crate::core::serve_client::{FileTransfer, ServeClient, ServeClientPool};
 use crate::ui::runner::ProgressRunner;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
@@ -15,15 +15,83 @@ use std::path::{Path, PathBuf};
 type UploadMetadata = std::collections::HashMap<PathBuf, PortableFileMetadata>;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct ServeFallback(String);
+#[error("{message}")]
+struct ServeFallback {
+    message: String,
+    unsupported: bool,
+}
 
 fn fallback_error(message: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(ServeFallback(message.into()))
+    anyhow::Error::new(ServeFallback {
+        message: message.into(),
+        unsupported: true,
+    })
 }
 
 pub(super) fn allows_legacy_fallback(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ServeFallback>().is_some()
+}
+
+pub(super) fn unsupported_operation(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ServeFallback>()
+        .is_some_and(|f| f.unsupported)
+}
+
+async fn connect_pool(
+    args: &Commands,
+    target: &str,
+    size: usize,
+    files: usize,
+) -> Result<(ServeClientPool, bool)> {
+    let mut direct = args.use_direct_tcp();
+    let mut requested = size;
+    loop {
+        let connecting = ProgressRunner::waiting("Connecting");
+        let result = crate::core::interrupt::read_only(ServeClientPool::connect_available(
+            target,
+            args.protocol_caps(),
+            requested,
+            direct,
+        ))
+        .await;
+        drop(connecting);
+        crate::core::interrupt::check()?;
+        match result {
+            Ok(pool) => {
+                if pool.len() < requested {
+                    super::report_fallback(
+                        args,
+                        "reduced_parallelism",
+                        &format!(
+                            "Opened {} of {requested} serve connections. Continuing with {}.",
+                            pool.len(),
+                            pool.len()
+                        ),
+                    );
+                }
+                return Ok((pool, direct));
+            }
+            Err(error) if error.prohibits_fallback() => return Err(error.into()),
+            Err(_) if direct => {
+                crate::core::interrupt::check()?;
+                direct = false;
+                requested = requested.min(files).max(1);
+                super::report_fallback(
+                    args,
+                    "direct_unavailable",
+                    "Direct connection unavailable. Trying serve over SSH.",
+                );
+            }
+            Err(error) => {
+                return Err(ServeFallback {
+                    message: format!("serve unavailable: {error}"),
+                    unsupported: false,
+                }
+                .into())
+            }
+        }
+    }
 }
 
 enum UploadDecision {
@@ -50,8 +118,12 @@ async fn upload_resume_offset(
             }
             Some(size)
         }
-        Err(_) => None,
+        Err(error) if crate::core::remote::backend::missing(&error) => None,
+        Err(error) => return Err(error.into()),
     };
+    if existing_size.is_none() {
+        return Ok(None);
+    }
     let local_clone = local_src.to_path_buf();
     let remote_str = remote_path.to_string();
     let decision = check_resume_state(
@@ -99,27 +171,113 @@ fn to_upload_decision(d: ResumeDecision) -> UploadDecision {
     }
 }
 
-fn serve_upload_pool_size(has_recursive_directory: bool, parallel: usize) -> usize {
-    if has_recursive_directory {
-        parallel
-    } else {
+fn serve_upload_pool_size(file_count: usize, parallel: usize, serial: bool) -> usize {
+    if serial {
         1
+    } else {
+        file_count.min(parallel).max(1)
     }
+}
+
+/// Large files run one at a time over ranges. Small files run in parallel
+/// afterwards. Do not open a connection for every theoretical range.
+fn serve_download_pool_size(
+    sizes: impl Iterator<Item = u64>,
+    parallel: usize,
+    direct: bool,
+) -> usize {
+    let mut small = 0usize;
+    let mut stripes = 1usize;
+    for size in sizes {
+        if direct && size >= STRIPING_MIN_FILE_SIZE {
+            stripes = stripes.max(ServeClientPool::stripe_limit(size));
+        } else {
+            small += 1;
+        }
+    }
+    small.max(stripes).min(parallel).max(1)
+}
+
+/// Check the prepared file on the remote filesystem, including any copied
+/// prefix. A hash of the bytes received over the wire cannot cover later
+/// metadata-copy operations that may replace the staged inode.
+async fn verify_stage(
+    client: &mut ServeClient,
+    file: &TransferItem,
+    stage: &StagedUpload,
+    received_hash: Option<&[u8; 32]>,
+) -> Result<()> {
+    let source = file.local_path.clone();
+    let (local, remote) = tokio::join!(
+        tokio::task::spawn_blocking(move || crate::core::checksum::calculate_hash(&source)),
+        client.hash(&stage.remote().path, 0, None)
+    );
+    let remote = remote?;
+    if bytes_to_hex(&remote) != local?? || received_hash.is_some_and(|hash| *hash != remote) {
+        bail!("hash mismatch for {}", file.local_path.display());
+    }
+    Ok(())
+}
+
+/// Older peers may append directly to the requested path. Never pass them
+/// the published name for an offset PUT, even when -V was not requested.
+async fn upload_suffix(
+    pool: &mut ServeClientPool,
+    file: &TransferItem,
+    offset: u64,
+    runner: &ProgressRunner,
+    metadata: Option<PortableFileMetadata>,
+) -> Result<()> {
+    let mut stage = StagedUpload::create(&file.remote, true).await?;
+    let result = async {
+        runner.set_current_file(
+            &file
+                .local_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            file.size,
+        );
+        stage.seed_prefix(offset).await?;
+        runner.inc_skipped(offset);
+        transfer_data(pool.first_mut().put_at_with_progress(
+            &stage.remote().path,
+            &file.local_path,
+            offset..file.size,
+            &runner.inc_callback(),
+        ))
+        .await?;
+        stage.prepare().await?;
+        {
+            let _verification = runner.verifying();
+            verify_stage(pool.first_mut(), file, &stage, None).await?;
+        }
+        if let Some(metadata) = metadata {
+            crate::core::remote::set_remote_attrs(stage.remote(), metadata).await?;
+        }
+        crate::core::interrupt::check()?;
+        stage.commit().await?;
+        runner.inc_items_processed();
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        stop_failed_upload(pool).await;
+    }
+    stage.cleanup().await;
+    result
 }
 
 pub(super) async fn handle_serve_upload(
     args: &Commands,
-    sources: &[PathBuf],
-    rdest: &RemotePath,
+    plan: &mut TransferTreePlan,
     ssh_target: &str,
-    excludes: &[regex::Regex],
     parallel: usize,
 ) -> Result<()> {
     crate::core::interrupt::check()?;
     if args.is_dry_run() {
         return Err(fallback_error("serve: dry-run fallback to legacy"));
     }
-    let plan = collect_upload_plan(sources, rdest, args.is_recursive(), excludes)?;
     let original_metadata: UploadMetadata = if args.is_preserve() {
         plan.files
             .iter()
@@ -133,8 +291,8 @@ pub(super) async fn handle_serve_upload(
     } else {
         Default::default()
     };
-    let has_recursive_directory = !plan.directories.is_empty();
-    if has_recursive_directory && (args.is_resume() || args.is_strict() || args.is_append()) {
+    let serial = args.is_resume() || args.is_strict() || args.is_append();
+    if !plan.directories.is_empty() && serial {
         return Err(fallback_error(
             "serve: recursive --resume/--strict/--append not supported, fallback to legacy",
         ));
@@ -145,33 +303,32 @@ pub(super) async fn handle_serve_upload(
     if args.is_sync() && (args.is_preserve() || args.is_verify()) {
         bail!("--sync cannot guarantee durable remote namespace publication with --preserve or --verify uploads; refusing before transfer");
     }
-    let pool_size = serve_upload_pool_size(has_recursive_directory, parallel);
-    let mut pool = if args.use_direct_tcp() {
-        ServeClientPool::connect_direct_with_caps(ssh_target, args.protocol_caps(), pool_size).await
-    } else {
-        ServeClientPool::connect_with_caps(ssh_target, args.protocol_caps(), pool_size).await
-    }
-    .map_err(|e| fallback_error(format!("serve unavailable: {e}")))?;
+    let pool_size = serve_upload_pool_size(plan.files.len(), parallel, serial);
+    let (mut pool, direct) = connect_pool(args, ssh_target, pool_size, plan.files.len()).await?;
     if args.is_sync() && !pool.supports_sync() {
         pool.close().await?;
         bail!("--sync requires every remote serve connection to advertise CAP_SYNC; refusing before transfer");
     }
     crate::core::interrupt::check()?;
-    let runner = ProgressRunner::new(
+    crate::ui::operation::set_backend(if direct { "direct" } else { "serve" });
+    let runner = ProgressRunner::new_without_signal_handler(
         plan.total_size,
         progress_mode(args),
         args.is_quiet(),
         crate::config::is_json_mode(),
-        crate::core::cleanup::cleanup_partial_files,
     )?;
     runner.set_operation_type("Uploading (serve)");
-    runner.set_verify_mode(args.is_verify());
+    runner.set_total_items(plan.files.len());
+    runner.set_files_found(plan.files.len() as u64);
+    runner.set_verify_mode(args.is_verify() && !plan.files.is_empty());
     for directory in &plan.directories {
+        crate::core::interrupt::check()?;
         pool.mkdir(&directory.remote.path).await?;
     }
 
-    if args.is_resume() || args.is_strict() || args.is_append() {
-        for file in plan.files {
+    if serial {
+        for file in plan.files.drain(..) {
+            crate::core::interrupt::check()?;
             let decision = upload_resume_offset(
                 &mut pool,
                 args,
@@ -180,25 +337,34 @@ pub(super) async fn handle_serve_upload(
                 file.size,
             )
             .await?;
-            let resume_overwrite = matches!(
-                &decision,
-                Some(UploadDecision::Overwrite | UploadDecision::Append(_))
-            );
-            if matches!(&decision, Some(UploadDecision::Skip)) {
-                (runner.inc_callback())(file.size);
+            if matches!(&decision, Some(UploadDecision::Skip))
+                && !args.is_sync()
+                && !args.is_preserve()
+            {
+                runner.set_current_file(
+                    &file
+                        .local_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    file.size,
+                );
+                runner.inc_skipped(file.size);
+                runner.inc_items_processed();
                 continue;
             }
+            // There is no fsync-only request. A zero-offset PUT is the only
+            // durable publication path also understood by older CAP_SYNC peers.
             let mut offset = match decision {
-                Some(UploadDecision::Append(offset)) => offset,
+                Some(UploadDecision::Append(offset)) if !args.is_sync() => offset,
                 _ => 0,
             };
             if offset > 0 && !pool.first_mut().supports_put_offset() {
-                if !crate::config::is_json_mode() {
-                    eprintln!(
-                        "bcmr: remote server does not advertise CAP_PUT_OFFSET; re-uploading '{}' from scratch",
-                        file.local_path.display()
-                    );
-                }
+                super::report_fallback(
+                    args,
+                    "offset_unsupported",
+                    "Remote serve lacks offset PUT. Uploading the complete file.",
+                );
                 offset = 0;
             }
             if offset == 0 {
@@ -207,47 +373,25 @@ pub(super) async fn handle_serve_upload(
                     vec![file],
                     &runner,
                     args,
-                    args.is_force() || resume_overwrite,
+                    args.is_force() || decision.is_some(),
                     &original_metadata,
                 )
                 .await?;
                 continue;
             }
-            (runner.file_callback())(
-                &file
-                    .local_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-                file.size,
-            );
-            pool.first_mut()
-                .put_at(&file.remote.path, &file.local_path, offset)
-                .await?;
-            if args.is_verify() {
-                let source = file.local_path.clone();
-                let local_hash = tokio::task::spawn_blocking(move || {
-                    crate::core::checksum::calculate_hash(&source)
-                })
-                .await??;
-                let remote_hash = pool.first_mut().hash(&file.remote.path, 0, None).await?;
-                if bytes_to_hex(&remote_hash) != local_hash {
-                    bail!("hash mismatch for {}", file.local_path.display());
-                }
-            }
-            if args.is_preserve() {
-                crate::core::remote::set_remote_attrs(
-                    &file.remote,
-                    original_metadata[&file.local_path],
-                )
-                .await?;
-            }
-            (runner.inc_callback())(file.size);
+            upload_suffix(
+                &mut pool,
+                &file,
+                offset,
+                &runner,
+                original_metadata.get(&file.local_path).copied(),
+            )
+            .await?;
         }
     } else {
         serve_upload_fresh_files(
             &mut pool,
-            plan.files,
+            std::mem::take(&mut plan.files),
             &runner,
             args,
             args.is_force(),
@@ -259,7 +403,12 @@ pub(super) async fn handle_serve_upload(
         preserve_directories(&plan.directories, true, args.is_sync()).await?;
     }
     pool.close().await?;
+    crate::ui::operation::record_directories(plan.directories.len());
     runner.finish_ok()
+}
+
+async fn stop_failed_upload(pool: &mut ServeClientPool) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), pool.close_in_place()).await;
 }
 
 async fn transfer_serve_batch(
@@ -267,6 +416,7 @@ async fn transfer_serve_batch(
     mut files: Vec<FileTransfer>,
     overwrite: bool,
     runner: &ProgressRunner,
+    staged: bool,
 ) -> Result<Vec<[u8; 32]>> {
     if files.len() == 1 {
         let file = files.pop().expect("one transfer");
@@ -274,30 +424,37 @@ async fn transfer_serve_batch(
             &file.local.file_name().unwrap_or_default().to_string_lossy(),
             file.size,
         );
-        let hash = if overwrite {
-            pool.first_mut()
-                .put_overwrite(&file.remote, &file.local)
-                .await?
-        } else {
-            pool.first_mut().put(&file.remote, &file.local).await?
-        };
-        (runner.inc_callback())(file.size);
+        let hash = transfer_data(pool.first_mut().put_with_progress(
+            &file.remote,
+            &file.local,
+            file.size,
+            overwrite,
+            &runner.inc_callback(),
+            &runner.skip_callback(),
+        ))
+        .await?;
+        if !staged {
+            runner.inc_items_processed();
+        }
         return Ok(vec![hash]);
     }
-    let file_callback = runner.file_callback();
-    Ok(pool
-        .pipelined_put_files_striped(
-            files,
-            overwrite,
-            runner.inc_callback(),
-            move |_index, path, size| {
-                file_callback(
-                    &path.file_name().unwrap_or_default().to_string_lossy(),
-                    size,
-                );
-            },
-        )
-        .await?)
+    use crate::core::serve_client::UploadEvent;
+    runner.set_parallel_mode(pool.len().min(files.len()));
+    let handle = runner.handle();
+    let writer = runner.handle();
+    Ok(transfer_data(pool.put_files_observed(
+        files,
+        overwrite,
+        move |slot, path, size, event| match event {
+            UploadEvent::Started => writer.start_worker(slot, path, size),
+            UploadEvent::Chunk(delta) => writer.advance_worker(slot, delta, false),
+            UploadEvent::Sent => writer.finish_worker(slot),
+        },
+        move |_index, path, size| {
+            handle.record_completed_file(path, size, !staged);
+        },
+    ))
+    .await?)
 }
 
 async fn serve_upload_fresh_files(
@@ -321,8 +478,11 @@ async fn serve_upload_fresh_files(
                 metadata: None,
             })
             .collect();
-        transfer_serve_batch(pool, transfers, allow_overwrite, runner).await?;
-        return Ok(());
+        let result = transfer_serve_batch(pool, transfers, allow_overwrite, runner, false).await;
+        if result.is_err() {
+            stop_failed_upload(pool).await;
+        }
+        return result.map(|_| ());
     }
 
     // The PUT protocol publishes before returning its hash and has no metadata
@@ -336,19 +496,33 @@ async fn serve_upload_fresh_files(
     for parent in parents {
         pool.mkdir(parent).await?;
     }
-    let mut stages: Vec<StagedUpload> = Vec::with_capacity(files.len());
-    for file in &files {
-        match StagedUpload::create(&file.remote, allow_overwrite).await {
-            Ok(stage) => stages.push(stage),
-            Err(error) => {
-                for stage in &stages {
-                    stage.cleanup().await;
+    // Bound metadata subprocesses independently of data streams. Always
+    // collect every creation result, even when one member of a batch failed,
+    // so all successful private stages remain reachable for cleanup.
+    let width = pool.len().clamp(1, 4);
+    let mut stages = Vec::with_capacity(files.len());
+    let result: Result<()> = async {
+        for group in files.chunks(width) {
+            crate::core::interrupt::check()?;
+            let mut failure = None;
+            for outcome in futures::future::join_all(
+                group
+                    .iter()
+                    .map(|file| StagedUpload::create(&file.remote, allow_overwrite)),
+            )
+            .await
+            {
+                match outcome {
+                    Ok(stage) => stages.push(stage),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
                 }
+            }
+            if let Some(error) = failure {
                 return Err(error.into());
             }
         }
-    }
-    let result: Result<()> = async {
         let transfers = files
             .iter()
             .zip(&stages)
@@ -359,48 +533,63 @@ async fn serve_upload_fresh_files(
                 metadata: None,
             })
             .collect();
-        let hashes = transfer_serve_batch(pool, transfers, false, runner).await?;
+        let hashes = transfer_serve_batch(pool, transfers, false, runner, true).await?;
         if hashes.len() != files.len() {
             bail!("serve upload returned an incomplete hash list");
         }
-        for ((file, stage), hash) in files.iter().zip(&mut stages).zip(&hashes) {
-            stage.prepare().await?;
-            if args.is_verify() {
-                let source = file.local_path.clone();
-                let local_hash = tokio::task::spawn_blocking(move || {
-                    crate::core::checksum::calculate_hash(&source)
-                })
-                .await??;
-                if bytes_to_hex(hash) != local_hash {
-                    bail!("hash mismatch for {}", file.local_path.display());
-                }
-            }
-            if args.is_preserve() {
-                crate::core::remote::set_remote_attrs(
-                    stage.remote(),
-                    original_metadata[&file.local_path],
-                )
-                .await?;
+        for ((files, stages), hashes) in files
+            .chunks(width)
+            .zip(stages.chunks_mut(width))
+            .zip(hashes.chunks(width))
+        {
+            crate::core::interrupt::check()?;
+            let operations = files
+                .iter()
+                .zip(stages)
+                .zip(hashes)
+                .zip(pool.members_mut())
+                .map(|(((file, stage), hash), client)| async move {
+                    stage.prepare().await?;
+                    if args.is_verify() {
+                        let _verification = runner.verifying();
+                        verify_stage(client, file, stage, Some(hash)).await?;
+                    }
+                    if args.is_preserve() {
+                        crate::core::remote::set_remote_attrs(
+                            stage.remote(),
+                            original_metadata[&file.local_path],
+                        )
+                        .await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                });
+            // Finish every outstanding preparation before any cleanup. The
+            // publish loop below is ordered and starts only after all checks.
+            for result in futures::future::join_all(operations).await {
+                result?;
             }
         }
         for stage in &mut stages {
+            crate::core::interrupt::check()?;
             stage.commit().await?;
+            runner.inc_items_processed();
         }
         Ok(())
     }
     .await;
-    for stage in &stages {
-        stage.cleanup().await;
+    if result.is_err() {
+        stop_failed_upload(pool).await;
+    }
+    for group in stages.chunks(width) {
+        futures::future::join_all(group.iter().map(StagedUpload::cleanup)).await;
     }
     result
 }
 
 pub(super) async fn handle_serve_download(
     args: &Commands,
-    sources: &[PathBuf],
-    dest: &std::path::Path,
+    plan: &mut TransferTreePlan,
     ssh_target: &str,
-    excludes: &[regex::Regex],
     parallel: usize,
 ) -> Result<()> {
     #[cfg(windows)]
@@ -416,39 +605,40 @@ pub(super) async fn handle_serve_download(
     if args.is_dry_run() {
         return Err(fallback_error("serve: dry-run fallback to legacy"));
     }
-    // SSH inventory is shared with legacy downloads. Older serve peers whose
-    // LIST does not follow directory links therefore retain correct selection.
-    let plan = collect_download_plan(sources, dest, args.is_recursive(), excludes).await?;
     if plan.files.is_empty() && plan.directories.is_empty() {
         return Ok(());
     }
-    let mut pool = if args.use_direct_tcp() {
-        ServeClientPool::connect_direct_with_caps(ssh_target, args.protocol_caps(), parallel).await
-    } else {
-        ServeClientPool::connect_with_caps(ssh_target, args.protocol_caps(), parallel).await
-    }
-    .map_err(|error| fallback_error(format!("serve unavailable: {error}")))?;
+    let parallel = serve_download_pool_size(
+        plan.files.iter().map(|f| f.size),
+        parallel,
+        args.use_direct_tcp(),
+    );
+    let (mut pool, direct) = connect_pool(args, ssh_target, parallel, plan.files.len()).await?;
     crate::core::interrupt::check()?;
-    let runner = ProgressRunner::new(
+    crate::ui::operation::set_backend(if direct { "direct" } else { "serve" });
+    let runner = ProgressRunner::new_without_signal_handler(
         plan.total_size,
         progress_mode(args),
         args.is_quiet(),
         crate::config::is_json_mode(),
-        crate::core::cleanup::cleanup_partial_files,
     )?;
     runner.set_operation_type("Downloading (serve)");
-    runner.set_verify_mode(args.is_verify());
+    runner.set_total_items(plan.files.len());
+    runner.set_files_found(plan.files.len() as u64);
+    runner.set_verify_mode(args.is_verify() && !plan.files.is_empty());
     for directory in &plan.directories {
+        crate::core::interrupt::check()?;
         if args.is_sync() {
             crate::core::io::create_dir_all_durable_async(&directory.local_path).await?;
         } else {
             tokio::fs::create_dir_all(&directory.local_path).await?;
         }
     }
-    let use_stripe = args.use_direct_tcp() && pool.len() > 1 && !args.is_verify();
+    let use_stripe = direct && pool.len() > 1;
     let mut big_files = Vec::new();
     let mut files_to_get = Vec::new();
-    for item in plan.files {
+    for item in plan.files.drain(..) {
+        crate::core::interrupt::check()?;
         let metadata = if args.is_preserve() {
             Some(crate::core::remote::get_remote_attrs(&item.remote).await?)
         } else {
@@ -471,38 +661,44 @@ pub(super) async fn handle_serve_download(
             &file.local.file_name().unwrap_or_default().to_string_lossy(),
             file.size,
         );
-        pool.striped_get_file_synced_with_metadata_and_overwrite(
-            &file.remote,
-            &file.local,
-            file.size,
+        transfer_data(pool.download_striped(
+            &file,
             args.is_sync(),
-            file.metadata,
             args.is_force(),
-        )
+            args.is_verify(),
+            &runner.inc_callback(),
+        ))
         .await?;
-        (runner.inc_callback())(file.size);
+        runner.inc_items_processed();
     }
     if !files_to_get.is_empty() {
-        let file_callback = runner.file_callback();
-        pool.pipelined_get_files_striped_with_overwrite(
+        use crate::core::serve_client::DownloadEvent;
+        let workers = pool.len().min(files_to_get.len());
+        runner.set_parallel_mode(workers);
+        let handle = runner.handle();
+        transfer_data(pool.get_files_observed(
             files_to_get,
             args.is_sync(),
             args.is_verify(),
             args.is_force(),
-            move |_index, path, size| {
-                file_callback(
-                    &path.file_name().unwrap_or_default().to_string_lossy(),
-                    size,
-                );
+            move |slot, _index, path, size, event| match event {
+                DownloadEvent::Started => handle.start_worker(slot, path, size),
+                DownloadEvent::Chunk { delta, .. } => handle.advance_worker(slot, delta, false),
+                DownloadEvent::Verifying => handle.verifying_download(slot, path, size),
+                DownloadEvent::Published => {
+                    handle.finish_worker(slot);
+                    handle.inc_items_processed();
+                }
             },
-            runner.inc_callback(),
-        )
+        ))
         .await?;
     }
+    crate::core::interrupt::check()?;
     if args.is_preserve() {
         preserve_directories(&plan.directories, false, args.is_sync()).await?;
     }
     pool.close().await?;
+    crate::ui::operation::record_directories(plan.directories.len());
     runner.finish_ok()
 }
 
@@ -535,8 +731,21 @@ mod fallback_tests {
     }
 
     #[test]
+    fn striping_matches_the_work_and_explicit_parallelism_limit() {
+        use super::{serve_download_pool_size as size, STRIPING_MIN_FILE_SIZE as LARGE};
+        assert_eq!(size([LARGE].into_iter(), 128, true), 4);
+        assert_eq!(size([LARGE, LARGE, LARGE].into_iter(), 8, true), 4);
+        assert_eq!(size([LARGE, 1, 2, 3, 4, 5].into_iter(), 8, true), 5);
+        assert_eq!(size([LARGE].into_iter(), 128, false), 1);
+        assert_eq!(size([u64::MAX].into_iter(), 2, true), 2);
+    }
+
+    #[test]
     fn single_file_upload_does_not_open_unused_parallel_sessions() {
-        assert_eq!(serve_upload_pool_size(false, 8), 1);
-        assert_eq!(serve_upload_pool_size(true, 8), 8);
+        assert_eq!(serve_upload_pool_size(0, 8, false), 1);
+        assert_eq!(serve_upload_pool_size(1, 8, false), 1);
+        assert_eq!(serve_upload_pool_size(3, 8, false), 3);
+        assert_eq!(serve_upload_pool_size(12, 8, false), 8);
+        assert_eq!(serve_upload_pool_size(12, 8, true), 1);
     }
 }

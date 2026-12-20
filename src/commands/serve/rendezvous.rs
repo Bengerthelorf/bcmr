@@ -41,8 +41,8 @@ impl RendezvousTasks {
     }
 
     pub(super) async fn drain_gracefully(mut self) {
-        for h in self.handles.drain(..) {
-            let _ = h.await;
+        for handle in &mut self.handles {
+            let _ = handle.await;
         }
     }
 }
@@ -204,4 +204,36 @@ async fn run_direct_session(
         Some(session_key),
     ))
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RendezvousTasks;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn cancelling_drain_drops_all_live_sessions() {
+        let mut tasks = RendezvousTasks::new();
+        let mut receivers = Vec::new();
+        for _ in 0..3 {
+            let (sender, receiver) = oneshot::channel::<()>();
+            receivers.push(receiver);
+            tasks.push(tokio::spawn(async move {
+                let _session = sender;
+                std::future::pending::<()>().await;
+            }));
+        }
+        tokio::select! {
+            biased;
+            _ = tasks.drain_gracefully() => panic!("live sessions must remain pending"),
+            _ = std::future::ready(()) => {}
+        }
+        for receiver in receivers {
+            assert!(tokio::time::timeout(Duration::from_secs(1), receiver)
+                .await
+                .expect("session detached while draining")
+                .is_err());
+        }
+    }
 }

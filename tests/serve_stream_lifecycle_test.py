@@ -5,9 +5,13 @@ BCMR=/absolute/path/to/bcmr python3 tests/serve_stream_lifecycle_test.py
 """
 import os
 from pathlib import Path
+import select
+import signal
+import socket
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -64,6 +68,51 @@ class ServeStreamLifecycleTests(unittest.TestCase):
 
     def assert_error(self, reply):
         self.assertEqual(reply[0], 0x83, f"expected an error, got {reply!r}")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signal delivery")
+    def test_signal_drops_only_own_upload_even_with_the_input_open(self):
+        self.target.write_bytes(b"original")
+        marker = self.root / ".bcmr.receive.unrelated"
+        marker.mkdir()
+        (marker / "keep").write_bytes(b"untouched")
+        before = set(self.root.iterdir())
+        partial = frame(self.put(100, overwrite=True)) + frame(data(b"unfinished"))
+        for stop, listener in ((signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGTERM, True)):
+            with self.subTest(stop=stop, listener=listener):
+                command = [BCMR, "serve", "--root", str(self.root)]
+                if listener:
+                    command.extend(["--listen", "127.0.0.1:0"])
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as server:
+                    client = None
+                    try:
+                        payload = frame(b"\x01\x02\x00") + partial
+                        if listener:
+                            self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+                            address = server.stdout.readline().decode().strip()
+                            self.assertTrue(address.startswith("LISTENING 127.0.0.1:"), address)
+                            client = socket.create_connection(("127.0.0.1", int(address.split(":")[-1])), 4)
+                            client.sendall(payload)
+                        else:
+                            server.stdin.write(payload)
+                            server.stdin.flush()
+                        deadline = time.monotonic() + 5
+                        while set(self.root.iterdir()) == before:
+                            self.assertIsNone(server.poll())
+                            self.assertLess(time.monotonic(), deadline, "no upload stage")
+                            time.sleep(.01)
+                        server.send_signal(stop)
+                        self.assertEqual(server.wait(timeout=4), 128 + stop)
+                        if not listener:
+                            self.assertEqual(server.stdout.read(), frame(b"\x81\x02\x00"))
+                    finally:
+                        if client is not None:
+                            client.close()
+                        if server.poll() is None:
+                            server.kill()
+                self.assertEqual(self.target.read_bytes(), b"original")
+                self.assertEqual((marker / "keep").read_bytes(), b"untouched")
+                self.assertEqual(set(self.root.iterdir()), before)
 
     # Control proves these fixtures negotiate, publish and reuse real framing.
     def test_regular_put_with_done_can_reuse_the_connection(self):

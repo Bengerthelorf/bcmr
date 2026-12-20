@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from urllib.parse import quote
 
 from shell_test_utils import with_system_zsh_fpath
 
@@ -20,8 +21,6 @@ BCMR = str(Path(os.environ.get("BCMR", "target/debug/bcmr")).resolve())
 
 class RemoteCompletionTests(unittest.TestCase):
     def setUp(self):
-        # A fixture under the account's actual home also exercises ~username
-        # through the real remote shell, without faking tilde expansion.
         self.temporary = tempfile.TemporaryDirectory(prefix="bcmr-completion-", dir=Path.home())
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -56,7 +55,7 @@ if target == 'denied-directory':
     if command == 'printf BCMR_EXEC_AVAILABLE':
         sys.stdout.write('BCMR_EXEC_AVAILABLE')
         sys.exit(0)
-    if not command.startswith("LC_ALL=C ls -1ap -- "):
+    if not command.startswith("LC_ALL=C find ") or "bcmr-complete" not in command:
         sys.exit('expected a directory listing')
     sys.stderr.write('ls: /private: Permission denied\\n')
     sys.exit(1)
@@ -95,14 +94,17 @@ os.execv('/bin/sh', ['sh', '-c', command])
                                "fixture:~/space and 'quote $(touch INJECTED)/"])
 
     def test_named_user_tilde_uses_real_shell_home(self):
-        username = pwd.getpwuid(os.getuid()).pw_name
-        relative = self.home.relative_to(Path.home())
+        account = pwd.getpwuid(os.getuid())
+        username = account.pw_name
+        relative = os.path.relpath(self.home, account.pw_dir)
         self.assert_candidates(f"fixture:~{username}/{relative}/Do",
                                [f"fixture:~{username}/{relative}/Documents/",
                                 f"fixture:~{username}/{relative}/Downloads/"])
-        result = self.complete(f"fixture:~{username}")
+        parent = os.path.relpath(self.root.parent, account.pw_dir)
+        prefix = f"fixture:~{username}" + ("" if parent == "." else f"/{parent}")
+        result = self.complete(prefix if parent == "." else prefix + "/")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"fixture:~{username}/{self.root.name}/", result.stdout.splitlines())
+        self.assertIn(f"{prefix}/{self.root.name}/", result.stdout.splitlines())
 
     def test_absolute_relative_and_empty_remote_paths(self):
         self.assert_candidates(f"fixture:{self.home}/Do",
@@ -118,6 +120,15 @@ os.execv('/bin/sh', ['sh', '-c', command])
         name = self.quoted.name
         self.assert_candidates(f"fixture:~/{name}/a", [f"fixture:~/{name}/a file's name.txt"])
         self.assertFalse((self.home / "INJECTED").exists())
+
+    def test_completion_does_not_split_controls_into_fabricated_candidates(self):
+        folder = self.home / "controls"
+        folder.mkdir()
+        for name in ("safe", "bad\ninvented", "bad\x1b[31m", "bad\u202e", "bad\tname"):
+            (folder / name).touch()
+        self.assert_candidates("fixture:controls/", ["fixture:controls/safe"])
+        uri = "scp://fixture" + quote(str(folder)) + "/bad%0A"
+        self.assert_candidates(uri, [uri + "invented"])
 
     def test_empty_directory_and_no_matches_are_successful(self):
         self.assert_candidates(f"fixture:{self.home}/empty/", [])

@@ -2,13 +2,19 @@
 
 mod common;
 
-use common::{bytes_to_hex, create_file, spawn_serve, spawn_serve_with_env, ServeChild};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
+#[cfg(feature = "test-support")]
 use bcmr::core::checksum;
+#[cfg(feature = "test-support")]
 use bcmr::core::serve_client::{FileTransfer, ServeClient, ServeClientPool};
+#[cfg(feature = "test-support")]
+use common::{bytes_to_hex, create_file};
+use common::{spawn_serve, spawn_serve_with_env, ServeChild};
+#[cfg(feature = "test-support")]
+use std::fs;
+#[cfg(feature = "test-support")]
+use std::path::{Path, PathBuf};
+#[cfg(feature = "test-support")]
+use std::sync::{Arc, Mutex};
 
 #[tokio::test]
 async fn serve_open_direct_channel_reply_is_well_formed() {
@@ -105,6 +111,7 @@ async fn serve_open_direct_channel_requires_cap() {
     let _ = child.wait().await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_put_get_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
@@ -398,6 +405,7 @@ async fn serve_ssh_transport_does_not_offer_cap_aead() {
     let _ = child.wait().await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_pipelined_put_many_files_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -449,6 +457,7 @@ async fn serve_direct_tcp_pipelined_put_many_files_succeeds() {
     client.close().await.unwrap();
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_pipelined_get_many_files_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -492,6 +501,7 @@ async fn serve_direct_tcp_pipelined_get_many_files_succeeds() {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_pool_striped_put_n4_succeeds() {
     let dir = tempfile::tempdir().unwrap();
@@ -552,6 +562,7 @@ async fn serve_direct_tcp_pool_striped_put_n4_succeeds() {
     assert_eq!(*received.lock().unwrap(), total_expected);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_put_single_large_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -584,6 +595,7 @@ async fn serve_direct_tcp_striped_put_single_large_file() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_get_single_large_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -605,6 +617,7 @@ async fn serve_direct_tcp_striped_get_single_large_file() {
     assert_eq!(std::fs::metadata(&dst).unwrap().len(), src_size);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_get_failure_preserves_existing_destination() {
     let dir = tempfile::tempdir().unwrap();
@@ -648,6 +661,7 @@ async fn serve_direct_tcp_striped_get_failure_preserves_existing_destination() {
 }
 
 #[cfg(unix)]
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_get_never_follows_a_replaced_staging_path() {
     use std::os::unix::fs::symlink;
@@ -690,6 +704,7 @@ async fn serve_direct_tcp_striped_get_never_follows_a_replaced_staging_path() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_zero_length_striped_get_still_checks_remote_exists() {
     let dir = tempfile::tempdir().unwrap();
@@ -712,6 +727,7 @@ async fn serve_direct_tcp_zero_length_striped_get_still_checks_remote_exists() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_put_truncates_existing_dst() {
     let dir = tempfile::tempdir().unwrap();
@@ -740,6 +756,7 @@ async fn serve_direct_tcp_striped_put_truncates_existing_dst() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_put_zero_byte_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -765,6 +782,7 @@ async fn serve_direct_tcp_striped_put_zero_byte_file() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn serve_direct_tcp_striped_put_tiny_file_skips_empty_buckets() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,10 +1,10 @@
 //! Native no-replace moves and non-following, captured source cleanup.
 use crate::core::error::BcmrError;
+use crate::core::remote::move_delivery::{self, Content};
 use crate::core::traversal;
-#[cfg(unix)]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Atomically rename an entry while preserving any existing destination.
 pub fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -140,7 +140,7 @@ enum EntryKind {
 }
 
 #[cfg(windows)]
-fn entry_handle(path: &Path) -> std::io::Result<same_file::Handle> {
+pub(crate) fn entry_handle(path: &Path) -> std::io::Result<same_file::Handle> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
@@ -215,6 +215,14 @@ impl SourceStamp {
         false
     }
 
+    fn matches_unmodified(&self, actual: &Self) -> bool {
+        #[cfg(unix)]
+        if self.kind != EntryKind::Directory && self.changed != actual.changed {
+            return false;
+        }
+        self.matches_after_rename(actual)
+    }
+
     fn matches_after_rename(&self, actual: &Self) -> bool {
         if !self.same_identity(actual) || self.readonly != actual.readonly {
             return false;
@@ -253,10 +261,197 @@ pub fn same_entry(source: &Path, destination: &Path) -> Result<bool, BcmrError> 
     }
 }
 
+pub fn same_referent(source: &Path, destination: &Path) -> bool {
+    let (Ok(left), Ok(right)) = (source.metadata(), destination.metadata()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        left.is_file()
+            && right.is_file()
+            && same_file::is_same_file(source, destination).unwrap_or(false)
+    }
+}
+
 #[derive(Debug)]
 struct CleanupEntry {
     path: PathBuf,
     stamp: SourceStamp,
+    // Standalone library callers may have no delivery records. In that
+    // case snapshot the original bytes before the caller starts copying.
+    original: Option<Content>,
+    deliveries: Vec<LocalDelivery>,
+}
+
+#[derive(Debug)]
+struct LocalDelivery {
+    path: PathBuf,
+    stamp: SourceStamp,
+    preserve_atime: bool,
+    sync: bool,
+}
+
+fn read_content(
+    path: &Path,
+    kind: EntryKind,
+    preserve_atime: bool,
+    sync: bool,
+) -> Result<Content, BcmrError> {
+    match kind {
+        EntryKind::File => Ok(Content::File(move_delivery::local_file_hash(
+            path,
+            preserve_atime,
+            sync,
+        )?)),
+        EntryKind::Symlink => Ok(Content::Link(
+            std::fs::read_link(path)?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )),
+        EntryKind::Directory => Err(BcmrError::InvalidInput(
+            "cannot read directory as a move payload".into(),
+        )),
+    }
+}
+
+async fn current_content(
+    path: &Path,
+    stamp: &SourceStamp,
+    preserve_atime: bool,
+    sync: bool,
+) -> Result<Content, BcmrError> {
+    let kind = stamp.kind;
+    // Do not block a runtime worker on large files. A plain synchronous
+    // executor remains supported by the standalone cleanup API.
+    if kind == EntryKind::File
+        && (stamp.len > 64 * 1024 || sync)
+        && tokio::runtime::Handle::try_current().is_ok()
+    {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || read_content(&path, kind, preserve_atime, sync)).await?
+    } else {
+        read_content(path, kind, preserve_atime, sync)
+    }
+}
+
+impl CleanupEntry {
+    /// Neither a nanosecond timestamp field nor a matching inode proves
+    /// content equality. Linux tmpfs can reuse the same ctime between writes.
+    /// Compare the quarantined source to each independently published target.
+    async fn validate_quarantined(&self, private: &Path) -> Result<(), BcmrError> {
+        if self.stamp.kind == EntryKind::Directory {
+            return self.check_deliveries();
+        }
+        let mut expected = self.original.clone();
+        let remote =
+            crate::core::interrupt::read_only(move_delivery::validate_local(&self.path)).await?;
+        if let Some(remote) = remote {
+            if expected.as_ref().is_some_and(|e| *e != remote) {
+                return Err(BcmrError::VerificationError(self.path.clone()));
+            }
+            expected = Some(remote);
+        }
+        self.check_deliveries()?;
+        // A preserved destination may have its atime restored through the
+        // read handle. Record the resulting ctime for the final name check.
+        let mut checked = Vec::with_capacity(self.deliveries.len());
+        for delivery in &self.deliveries {
+            crate::core::interrupt::check()?;
+            let actual = current_content(
+                &delivery.path,
+                &delivery.stamp,
+                delivery.preserve_atime,
+                delivery.sync,
+            )
+            .await?;
+            if expected.as_ref().is_some_and(|e| *e != actual) {
+                return Err(BcmrError::VerificationError(delivery.path.clone()));
+            }
+            expected = Some(actual);
+            let after = SourceStamp::capture(&delivery.path)?;
+            if !delivery.stamp.matches_after_rename(&after) {
+                return Err(BcmrError::DestinationChanged(delivery.path.clone()));
+            }
+            #[cfg(unix)]
+            if !delivery.preserve_atime && delivery.stamp.changed != after.changed {
+                return Err(BcmrError::DestinationChanged(delivery.path.clone()));
+            }
+            checked.push(after);
+        }
+        let expected = expected.ok_or_else(|| {
+            BcmrError::InvalidInput(format!(
+                "no verified delivery for '{}'; source cleanup refused",
+                self.path.display()
+            ))
+        })?;
+        let actual = current_content(private, &self.stamp, false, false).await?;
+        if !self
+            .stamp
+            .matches_after_rename(&SourceStamp::capture(private)?)
+            || self
+                .original
+                .as_ref()
+                .is_some_and(|original| *original != actual)
+        {
+            return Err(BcmrError::SourceChanged(self.path.clone()));
+        }
+        if actual != expected {
+            // Neither side's metadata changed, so we cannot attribute the
+            // mismatch to a specific writer or path.
+            return Err(BcmrError::VerificationError(self.path.clone()));
+        }
+        for (delivery, stamp) in self.deliveries.iter().zip(checked) {
+            if !stamp.matches_unmodified(&SourceStamp::capture(&delivery.path)?) {
+                return Err(BcmrError::DestinationChanged(delivery.path.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_deliveries(&self) -> Result<(), BcmrError> {
+        for delivery in &self.deliveries {
+            let valid = SourceStamp::capture(&delivery.path)
+                .is_ok_and(|now| delivery.stamp.matches_unmodified(&now));
+            if !valid {
+                return Err(BcmrError::DestinationChanged(delivery.path.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A single local target. Each writer records the entry it just published.
+/// Keep this scoped to the move so errors cannot leak witnesses to another run.
+#[derive(Default)]
+pub struct LocalDeliveries(Mutex<HashMap<PathBuf, LocalDelivery>>);
+
+impl LocalDeliveries {
+    /// Bind one source path to the local entry just published for it.
+    pub fn record(
+        &self,
+        source: &Path,
+        path: &Path,
+        preserve_atime: bool,
+        sync: bool,
+    ) -> Result<(), BcmrError> {
+        let delivery = LocalDelivery {
+            preserve_atime,
+            sync,
+            path: std::path::absolute(path)?,
+            stamp: SourceStamp::capture(path)?,
+        };
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(std::path::absolute(source)?, delivery);
+        Ok(())
+    }
 }
 
 /// A preorder, non-following selection captured before copying begins.
@@ -264,17 +459,55 @@ struct CleanupEntry {
 #[derive(Debug)]
 pub struct LocalCleanupPlan {
     entries: Vec<CleanupEntry>,
+    inventory: traversal::LocalInventory,
 }
 
 impl LocalCleanupPlan {
+    /// Standalone cleanup snapshots the bytes at selection time.
+    #[allow(dead_code)] // Library API. CLI moves require delivery records.
     pub fn capture(paths: &[PathBuf], excludes: &[regex::Regex]) -> Result<Self, BcmrError> {
+        Self::capture_entries(paths, excludes, true)
+    }
+
+    /// CLI moves must supply concrete delivery records. Comparing those
+    /// directly with the private entry avoids another full pre-copy read.
+    pub fn capture_for_transfer(
+        paths: &[PathBuf],
+        excludes: &[regex::Regex],
+    ) -> Result<Self, BcmrError> {
+        Self::capture_entries(paths, excludes, false)
+    }
+
+    pub fn transfer_inventory(&self) -> Result<traversal::LocalInventory, BcmrError> {
+        for entry in &self.entries {
+            crate::core::interrupt::check()?;
+            let current = SourceStamp::capture(&entry.path).map_err(|error| match error {
+                BcmrError::Io(cause) if cause.kind() != std::io::ErrorKind::NotFound => {
+                    BcmrError::Io(cause)
+                }
+                _ => BcmrError::SourceChanged(entry.path.clone()),
+            })?;
+            if !entry.stamp.matches_unmodified(&current) {
+                return Err(BcmrError::SourceChanged(entry.path.clone()));
+            }
+        }
+        Ok(self.inventory.clone())
+    }
+
+    fn capture_entries(
+        paths: &[PathBuf],
+        excludes: &[regex::Regex],
+        snapshot: bool,
+    ) -> Result<Self, BcmrError> {
         crate::core::interrupt::check()?;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
+        let mut inventory = HashMap::new();
         for source in paths {
             if traversal::is_copy_excluded(source, source, excludes) {
                 continue;
             }
+            let mut selected = Vec::new();
             // Explicit no_deref keeps both root and descendant links as leaves;
             // preorder pruning happens before reading excluded directories.
             for entry in traversal::copy_walk(source, true, 0, true, excludes) {
@@ -282,14 +515,51 @@ impl LocalCleanupPlan {
                 let entry = entry?;
                 let path = std::path::absolute(entry.path())?;
                 if seen.insert(path.clone()) {
+                    let stamp = SourceStamp::capture(&path)?;
+                    let original = if snapshot && stamp.kind != EntryKind::Directory {
+                        Some(read_content(&path, stamp.kind, false, false)?)
+                    } else {
+                        None
+                    };
                     entries.push(CleanupEntry {
-                        stamp: SourceStamp::capture(&path)?,
+                        stamp,
+                        original,
+                        deliveries: Vec::new(),
                         path,
                     });
                 }
+                if !snapshot {
+                    selected.push(entry);
+                }
+            }
+            if !snapshot {
+                inventory.insert(source.clone(), selected);
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            inventory: inventory.into(),
+        })
+    }
+
+    /// Attach one complete target before cleanup. Missing entries abort the move.
+    pub fn attach(&mut self, batch: LocalDeliveries) -> Result<(), BcmrError> {
+        let mut deliveries = batch.0.into_inner().unwrap_or_else(|p| p.into_inner());
+        for entry in &mut self.entries {
+            let delivery = deliveries.remove(&entry.path).ok_or_else(|| {
+                BcmrError::InvalidInput(format!(
+                    "move did not deliver '{}', refusing source cleanup",
+                    entry.path.display()
+                ))
+            })?;
+            if entry.stamp.kind != delivery.stamp.kind
+                || (entry.stamp.kind == EntryKind::File && entry.stamp.len != delivery.stamp.len)
+            {
+                return Err(BcmrError::DestinationChanged(delivery.path));
+            }
+            entry.deliveries.push(delivery);
+        }
+        Ok(())
     }
 
     pub async fn remove(&self) -> Result<(), BcmrError> {
@@ -317,6 +587,13 @@ impl LocalCleanupPlan {
         mut before_quarantine: impl FnMut(&Path),
         mut after_quarantine: impl FnMut(&Path, &Path),
     ) -> Result<(), BcmrError> {
+        let _recovery = crate::core::interrupt::protect_cleanup()?;
+        // Fail before deleting a single source if an earlier target was lost
+        // while a later target was being copied. Recheck after each quarantine.
+        for entry in &self.entries {
+            crate::core::interrupt::check()?;
+            entry.check_deliveries()?;
+        }
         #[cfg(unix)]
         let (mut aliases, mut expected_changes) = {
             let mut aliases: HashMap<_, Vec<&CleanupEntry>> = HashMap::new();
@@ -332,7 +609,7 @@ impl LocalCleanupPlan {
                     if !previous.stamp.matches_after_rename(&entry.stamp)
                         || previous.stamp.changed != entry.stamp.changed
                     {
-                        return Err(BcmrError::DestinationChanged(entry.path.clone()));
+                        return Err(BcmrError::SourceChanged(entry.path.clone()));
                     }
                 }
                 group.push(entry);
@@ -355,13 +632,13 @@ impl LocalCleanupPlan {
                 Err(error) => return Err(error),
             };
             if !entry.stamp.matches_after_rename(&actual) {
-                return Err(BcmrError::DestinationChanged(entry.path.clone()));
+                return Err(BcmrError::SourceChanged(entry.path.clone()));
             }
             #[cfg(unix)]
             if entry.stamp.kind != EntryKind::Directory
                 && expected_changes.get(&entry.stamp.identity) != Some(&actual.changed)
             {
-                return Err(BcmrError::DestinationChanged(entry.path.clone()));
+                return Err(BcmrError::SourceChanged(entry.path.clone()));
             }
             if entry.stamp.kind == EntryKind::Directory {
                 // Surviving parents can contain excluded or newly created
@@ -401,40 +678,19 @@ impl LocalCleanupPlan {
                 .as_ref()
                 .is_ok_and(|actual| entry.stamp.matches_after_rename(actual))
             {
-                let restored = rename_no_replace(&private_path, &entry.path);
-                if restored.is_ok() {
+                if rename_no_replace(&private_path, &entry.path).is_ok() {
                     let _ = std::fs::remove_dir(quarantine.path());
+                    return Err(BcmrError::SourceChanged(entry.path.clone()));
                 }
                 return Err(BcmrError::InvalidInput(format!(
-                    "source '{}' changed before cleanup; {}",
+                    "source '{}' changed before cleanup; uncopied recovery data retained at '{}'",
                     entry.path.display(),
-                    if restored.is_ok() {
-                        "uncopied entry restored".to_string()
-                    } else {
-                        format!(
-                            "uncopied recovery data retained at '{}'",
-                            private_path.display()
-                        )
-                    }
+                    private_path.display()
                 )));
             }
             let validation = async {
                 crate::core::interrupt::check()?;
-                if entry.stamp.kind != EntryKind::Directory
-                    && crate::core::remote::move_delivery::has_local(&entry.path)
-                {
-                    // The original name is now absent. A destination that is
-                    // merely another spelling of that entry cannot validate.
-                    // Keep quarantine alive until the read finishes or cancels.
-                    crate::core::interrupt::read_only(
-                        crate::core::remote::move_delivery::validate_local(&entry.path),
-                    )
-                    .await?;
-                    let actual = SourceStamp::capture(&private_path)?;
-                    if !entry.stamp.matches_after_rename(&actual) {
-                        return Err(BcmrError::DestinationChanged(entry.path.clone()));
-                    }
-                }
+                entry.validate_quarantined(&private_path).await?;
                 crate::core::interrupt::check()
             }
             .await;
@@ -478,7 +734,7 @@ impl LocalCleanupPlan {
                 if !entry.stamp.matches_after_rename(&updated)
                     || !next.stamp.matches_after_rename(&updated)
                 {
-                    return Err(BcmrError::DestinationChanged(next.path.clone()));
+                    return Err(BcmrError::SourceChanged(next.path.clone()));
                 }
                 // Rename and unlink change every hardlink's shared ctime.
                 // Refresh only that field after our verified own operation;
@@ -582,6 +838,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cleanup_compares_bytes_even_when_all_metadata_matches() {
+        for change_source in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let dest = dir.path().join("destination");
+            std::fs::write(&source, b"copied").unwrap();
+            std::fs::write(&dest, b"copied").unwrap();
+            let mut plan =
+                LocalCleanupPlan::capture_for_transfer(std::slice::from_ref(&source), &[]).unwrap();
+            let batch = LocalDeliveries::default();
+            batch.record(&source, &dest, false, false).unwrap();
+            plan.attach(batch).unwrap();
+            let changed = if change_source { &source } else { &dest };
+            let metadata = changed.metadata().unwrap();
+            std::fs::write(changed, b"newest").unwrap();
+            filetime::set_file_mtime(
+                changed,
+                filetime::FileTime::from_last_modification_time(&metadata),
+            )
+            .unwrap();
+            // Simulate a coarse clock without relying on the host's tick rate.
+            #[cfg(unix)]
+            {
+                plan.entries[0].stamp.changed = SourceStamp::capture(&source).unwrap().changed;
+                plan.entries[0].deliveries[0].stamp.changed =
+                    SourceStamp::capture(&dest).unwrap().changed;
+            }
+            let mut reached_quarantine = false;
+            assert!(matches!(
+                plan.remove_with_hooks(|_| {}, |_, _| reached_quarantine = true),
+                Err(BcmrError::VerificationError(ref path)) if path == &source
+            ));
+            assert!(reached_quarantine);
+            assert!(source.exists());
+            assert_eq!(std::fs::read(changed).unwrap(), b"newest");
+        }
+    }
+
+    #[test]
+    fn cleanup_restores_rewrite_after_quarantine_with_matching_length_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"copied").unwrap();
+        let plan = LocalCleanupPlan::capture(std::slice::from_ref(&source), &[]).unwrap();
+        let result = plan.remove_with_hooks(
+            |_| {},
+            |_, private| {
+                let metadata = private.metadata().unwrap();
+                std::fs::write(private, b"newest").unwrap();
+                filetime::set_file_mtime(
+                    private,
+                    filetime::FileTime::from_last_modification_time(&metadata),
+                )
+                .unwrap();
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(source).unwrap(), b"newest");
+    }
+
+    #[tokio::test]
+    async fn transfer_cleanup_refuses_a_missing_delivery_and_preserves_target_atime() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let dest = dir.path().join("destination");
+        std::fs::write(&source, b"copied").unwrap();
+        std::fs::write(&dest, b"copied").unwrap();
+        let atime = filetime::FileTime::from_unix_time(1_500_000_001, 0);
+        filetime::set_file_atime(&dest, atime).unwrap();
+        let mut plan =
+            LocalCleanupPlan::capture_for_transfer(std::slice::from_ref(&source), &[]).unwrap();
+        assert!(plan.remove().await.is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"copied");
+
+        plan = LocalCleanupPlan::capture_for_transfer(std::slice::from_ref(&source), &[]).unwrap();
+        let batch = LocalDeliveries::default();
+        batch.record(&source, &dest, true, cfg!(unix)).unwrap();
+        plan.attach(batch).unwrap();
+        plan.remove().await.unwrap();
+        assert!(!source.exists());
+        assert_eq!(
+            filetime::FileTime::from_last_access_time(&dest.metadata().unwrap()),
+            atime
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cleanup_preserves_same_length_rewrite_with_restored_mtime() {
@@ -667,7 +1010,7 @@ mod tests {
             std::fs::rename(path, &original).unwrap();
             std::fs::write(path, b"uncopied competitor").unwrap();
         });
-        assert!(result.is_err());
+        assert!(matches!(result, Err(BcmrError::SourceChanged(ref path)) if path == &source));
         assert_eq!(std::fs::read(source).unwrap(), b"uncopied competitor");
         assert_eq!(std::fs::read(original).unwrap(), b"copied");
     }

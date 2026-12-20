@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Composite boundary regressions through real shell and subsystem processes."""
+import json
 import os
 import signal
 import subprocess
@@ -78,12 +79,40 @@ os.execv('/bin/sh',""", 1)
     def test_composite_rejects_explicit_force_strategies(self):
         local = self.put(self.local, 'local', 'one')
         self.put(self.home, 'remote', 'two')
-        for strategy in ('--reflink=force', '--sparse=always'):
+        for strategy in ('--reflink=force', '--sparse=force', '--sparse=FORCE', '--sparse=always'):
             with self.subTest(strategy=strategy):
                 result = self.run_bcmr('copy', strategy, '--bandwidth-limit=1MiB',
                                        local, 'fixture:remote', self.dest)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_single_remote_copy_cannot_ignore_forced_local_strategies(self):
+        source = self.put(self.local, 'input', 'data')
+        for strategy in ('--reflink=FORCE', '--sparse=force'):
+            with self.subTest(strategy=strategy):
+                result = self.run_bcmr('copy', strategy, source, 'fixture:output')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('requires a local copy', result.stderr)
+                self.assertFalse((self.home / 'output').exists())
+
+    def test_configured_layout_is_checked_before_fanout_and_can_be_overridden(self):
+        source = self.put(self.local, "payload", "data")
+        for option in ("sparse", "reflink"):
+            cfg = self.put(self.root, "layout.toml", f'[copy]\n{option} = "FORCE"\n')
+            args = ("--json", "--config", cfg, source, "--to", "early", "--to", "fixture:late")
+            for cmd in ("copy", "move"):
+                with self.subTest(option=option, command=cmd):
+                    result = self.run_bcmr(cmd, *args)
+                    self.assertEqual(result.returncode, 2, result)
+                    record = json.loads(result.stdout)
+                    self.assertEqual(record["error_kind"], "invalid_input")
+                    self.assertIn("requires a local copy", record["error"])
+                    self.assertFalse((self.local / "early").exists())
+                    self.assertFalse((self.home / "late").exists())
+                    self.assertEqual(source.read_text(), "data")
+            self.assert_ok(self.run_bcmr("copy", "--config", cfg, f"--{option}=auto",
+                                         source, f"fixture:override-{option}"))
+            self.assertEqual((self.home / f"override-{option}").read_text(), "data")
 
     def test_interrupt_last_link_publication_keeps_move_source(self):
         source = self.home / 'link'
@@ -131,7 +160,11 @@ class SftpChannelDenialTests(unittest.TestCase):
             "sys.stderr.write('This service allows sftp connections only.\\n'); sys.exit(1)",
             "sys.stderr.write('exec request failed on channel 0\\n'); sys.exit(255)")
         transport.write_text(script)
-        self.assert_ok(self.run_bcmr('copy', 'fixture:restricted', self.dest))
+        result = self.run_bcmr('copy', '--json', 'fixture:restricted', self.dest)
+        self.assert_ok(result)
+        summary = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(summary['backend'], 'sftp')
+        self.assertEqual(summary['fallback_reasons'], ['exec_unavailable'])
         self.assertEqual((self.dest / 'restricted').read_text(), source.read_text())
 
 

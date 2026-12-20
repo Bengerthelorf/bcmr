@@ -23,10 +23,17 @@ impl fmt::Display for ActionType {
     }
 }
 
-pub fn print_dry_run(action: ActionType, path: &str, details: Option<&str>) {
+pub fn print_dry_run(action: ActionType, path: &str, details: Option<&str>) -> std::io::Result<()> {
     if crate::config::is_json_mode() {
-        return;
+        return super::json::emit_path_plan(
+            &action.to_string().to_ascii_lowercase(),
+            std::path::Path::new(path),
+            details.map(std::path::Path::new),
+            "path",
+            None,
+        );
     }
+    let label = action.to_string();
     let color = match action {
         ActionType::Remove => Color::Red,
         ActionType::Add => Color::Green,
@@ -36,19 +43,20 @@ pub fn print_dry_run(action: ActionType, path: &str, details: Option<&str>) {
         ActionType::Skip => Color::DarkGrey,
     };
 
-    if crate::ui::progress::color_enabled_for_stdout() {
+    if super::operation::styled_preview() {
         print!("{}", SetForegroundColor(color));
-        print!("{:<10} ", action);
+        print!("{label:<10} ");
         print!("{}", ResetColor);
     } else {
-        print!("{:<10} ", action);
+        print!("{label:<10} ");
     }
 
-    print!("{}", path);
+    print!("{}", super::utils::terminal_text(path));
 
     if let Some(detail) = details {
-        print!(" -> {}", detail);
+        print!(" -> {}", super::utils::terminal_text(detail));
     }
 
     println!();
+    Ok(())
 }

@@ -45,8 +45,12 @@ fn collect_list_bound(
     let root = filesystem.path();
     let binding = super::listing::BoundListing::from_filesystem(filesystem.clone());
     let mut out = Vec::new();
-    let mut pending = vec![(base.clone(), Vec::<std::path::PathBuf>::new())];
-    while let Some((path, mut ancestors)) = pending.pop() {
+    let mut pending = vec![(base.clone(), 0usize)];
+    let mut ancestors = Vec::new();
+    // Type + count. Each entry adds a string length, size, mtime and kind.
+    let mut encoded_size = 5usize;
+    while let Some((path, depth)) = pending.pop() {
+        ancestors.truncate(depth);
         // Validate each followed target before opening or enumerating it.
         // Checking only the initial LIST root permits descendant symlinks
         // to disclose names and metadata outside the server jail.
@@ -72,13 +76,23 @@ fn collect_list_bound(
                 .collect::<Vec<_>>();
             children.sort();
             for child in children.into_iter().rev() {
-                pending.push((child, ancestors.clone()));
+                pending.push((child, depth + 1));
             }
         }
         if path == base {
             continue;
         }
-        let rel = path.strip_prefix(&base)?.to_string_lossy().into_owned();
+        let rel = path
+            .strip_prefix(&base)?
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 filename in server listing"))?
+            .to_owned();
+        #[cfg(windows)]
+        let rel = rel.replace('\\', "/");
+        encoded_size = encoded_size.saturating_add(21).saturating_add(rel.len());
+        if encoded_size > crate::core::protocol::MAX_FRAME_SIZE {
+            bail!("directory listing exceeds the protocol frame limit");
+        }
         out.push(ListEntry {
             path: rel,
             size: observation.size,
@@ -95,7 +109,8 @@ pub(super) async fn handle_hash(
     offset: u64,
     limit: Option<u64>,
 ) -> Result<Message> {
-    let mut file = filesystem.read(Path::new(path))?;
+    let (mut file, snapshot) = filesystem.read(Path::new(path))?;
+    let available = snapshot.len.saturating_sub(offset);
     let hash = tokio::task::spawn_blocking(move || -> Result<String> {
         use std::io::Read;
         if offset > 0 {
@@ -103,27 +118,19 @@ pub(super) async fn handle_hash(
             file.seek(std::io::SeekFrom::Start(offset))?;
         }
         let mut hasher = blake3::Hasher::new();
-        let mut remaining = limit;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            let to_read = match remaining {
-                Some(0) => break,
-                Some(r) => r.min(buf.len() as u64) as usize,
-                None => buf.len(),
-            };
-            let n = file.read(&mut buf[..to_read])?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            if let Some(r) = remaining.as_mut() {
-                *r -= n as u64;
-            }
+        let mut remaining = limit.unwrap_or(available).min(available);
+        let mut buf = vec![0u8; remaining.min(CHUNK_SIZE as u64) as usize];
+        while remaining > 0 {
+            let count = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..count])?;
+            hasher.update(&buf[..count]);
+            remaining -= count as u64;
         }
         Ok(hasher.finalize().to_hex().to_string())
     })
     .await??;
 
+    filesystem.confirm_read(path, &snapshot)?;
     Ok(Message::HashResponse { hash })
 }
 
@@ -141,13 +148,19 @@ pub(super) async fn handle_get<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let file = filesystem.read(Path::new(path))?;
+    let (file, snapshot) = filesystem.read(Path::new(path))?;
+    let mut remaining = snapshot.len.saturating_sub(offset);
     // splice(2) hardcodes STDOUT_FILENO and bypasses userspace, so it
     // can't run with compression or AEAD.
     #[cfg(target_os = "linux")]
     {
         if fast && algo == CompressionAlgo::None && allow_splice && !framing.is_aead() {
-            return handle_get_splice_linux(file, offset, out).await;
+            handle_get_splice_linux(file, offset, remaining, out).await?;
+            filesystem.confirm_read(path, &snapshot)?;
+            framing
+                .write_message(out, &Message::Ok { hash: None })
+                .await?;
+            return Ok(());
         }
     }
     let _ = allow_splice;
@@ -161,19 +174,25 @@ where
     }
 
     let mut hasher = (!fast).then(blake3::Hasher::new);
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
+    let mut buf = vec![0u8; remaining.min(CHUNK_SIZE as u64) as usize];
+    while remaining > 0 {
+        let count = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..count]).await?;
+        remaining -= count as u64;
         if let Some(h) = hasher.as_mut() {
-            h.update(&buf[..n]);
+            h.update(&buf[..count]);
         }
-        let frame = compress::encode_block(algo, buf[..n].to_vec())?;
+        let payload = if remaining == 0 {
+            buf.truncate(count);
+            std::mem::take(&mut buf)
+        } else {
+            buf[..count].to_vec()
+        };
+        let frame = compress::encode_block(algo, payload)?;
         framing.write_message(out, &frame).await?;
     }
 
+    filesystem.confirm_read(path, &snapshot)?;
     let hash = hasher.map(|h| h.finalize().to_hex().to_string());
     framing.write_message(out, &Message::Ok { hash }).await?;
     Ok(())
@@ -183,6 +202,7 @@ where
 pub(super) async fn handle_get_splice_linux<W>(
     mut std_file: std::fs::File,
     offset: u64,
+    total_size: u64,
     out: &mut W,
 ) -> Result<()>
 where
@@ -198,8 +218,6 @@ where
         if offset > 0 {
             std_file.seek(std::io::SeekFrom::Start(offset))?;
         }
-        let total_size = std_file.metadata()?.len().saturating_sub(offset);
-
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
             return Err(std::io::Error::last_os_error());
@@ -234,13 +252,6 @@ where
             splice_n(file_fd, pipe_w_fd, pipe_r_fd, stdout_fd, chunk)?;
             remaining -= chunk as u64;
         }
-
-        // Ok { hash: None } = [u32 payload_len=2][u8 TYPE_OK=0x82][u8 present=0].
-        let mut ok_frame = [0u8; 6];
-        ok_frame[0..4].copy_from_slice(&2u32.to_le_bytes());
-        ok_frame[4] = 0x82;
-        ok_frame[5] = 0;
-        write_all_fd(stdout_fd, &ok_frame)?;
 
         drop(pipe_r);
         drop(pipe_w);
@@ -351,8 +362,6 @@ where
     W: tokio::io::AsyncWrite + Unpin,
     R: tokio::io::AsyncRead + Unpin,
 {
-    use tokio::io::AsyncSeekExt;
-
     let PutOptions {
         declared_size,
         offset,
@@ -366,19 +375,11 @@ where
             declared_size
         );
     }
-    // A fresh PUT is written through a handle-bound transaction. The
-    // overwrite policy is enforced both at staging time and again by the
-    // atomic commit, so a concurrent creator cannot slip between a preflight
-    // check and publication. offset>0 is a content-proved resume.
-    let (mut file, transaction) = if offset == 0 {
-        let transaction = filesystem.atomic_file(Path::new(path), overwrite, sync)?;
-        let file = fs::File::from_std(transaction.try_clone_file()?);
-        (file, Some(transaction))
-    } else {
-        let mut f = fs::File::from_std(filesystem.write(Path::new(path), false, sync)?);
-        f.seek(std::io::SeekFrom::Start(offset)).await?;
-        (f, None)
-    };
+    // Resume must keep the validated prefix intact until the entire suffix
+    // arrives. The retained entry and its parent are rechecked at commit.
+    let transaction = filesystem.atomic_file(Path::new(path), overwrite, sync)?;
+    transaction.seed_prefix(offset).await?;
+    let mut file = fs::File::from_std(transaction.try_clone_file()?);
     let mut hasher = if offset == 0 {
         Some(blake3::Hasher::new())
     } else {
@@ -398,6 +399,13 @@ where
                      dedup would misalign CAS boundaries",
                     block_size,
                     CHUNK_SIZE
+                );
+            }
+            let expected_blocks = declared_size.div_ceil(CHUNK_SIZE as u64);
+            if hashes.len() as u64 != expected_blocks {
+                bail!(
+                    "put: expected {expected_blocks} block hashes, got {}",
+                    hashes.len()
                 );
             }
             if let Some(cap) = cas::cap_bytes() {
@@ -453,7 +461,7 @@ where
     }
 
     if let Some(state) = dedup_state.as_mut() {
-        flush_remaining_cas_blocks(
+        write_cached_prefix(
             state,
             &mut file,
             hasher.as_mut(),
@@ -461,6 +469,9 @@ where
             declared_size,
         )
         .await?;
+        if state.cursor != state.hashes.len() {
+            bail!("put: client did not send missing block {}", state.cursor);
+        }
     }
     if written != declared_size {
         bail!(
@@ -471,14 +482,8 @@ where
     }
 
     file.flush().await?;
-    if sync && transaction.is_none() {
-        file.sync_all().await?;
-    }
     drop(file);
-
-    if let Some(transaction) = transaction {
-        transaction.commit(sync)?;
-    }
+    transaction.commit(sync)?;
 
     let hash = hasher.map(|h| h.finalize().to_hex().to_string());
     Ok(Message::Ok { hash })
@@ -506,26 +511,20 @@ async fn consume_block(
     declared_size: u64,
 ) -> Result<()> {
     if let Some(state) = dedup {
-        while state.cursor < state.hashes.len() && !state.is_missing(state.cursor) {
-            let cached = state.store.read(&state.hashes[state.cursor])?;
-            enforce_write_bound(*written, cached.len(), declared_size)?;
-            if let Some(h) = hasher.as_mut() {
-                h.update(&cached);
-            }
-            file.write_all(&cached).await?;
-            *written = crate::core::protocol::checked_transfer_total(
-                *written,
-                cached.len(),
-                declared_size,
-            )?;
-            state.cursor += 1;
+        write_cached_prefix(state, file, hasher.as_deref_mut(), written, declared_size).await?;
+        let Some(expected) = state.hashes.get(state.cursor) else {
+            bail!("put: data after the final dedup block");
+        };
+        check_dedup_size(*written, block.len(), declared_size)?;
+        if blake3::hash(block).as_bytes() != expected {
+            bail!(
+                "put: block {} does not match the advertised hash",
+                state.cursor
+            );
         }
-        if state.cursor < state.hashes.len() && state.is_missing(state.cursor) {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(blake3::hash(block).as_bytes());
-            let _ = state.store.write(&h, block);
-            state.cursor += 1;
-        }
+        // A disabled or full cache must not fail a validated transfer.
+        let _ = state.store.write(expected, block);
+        state.cursor += 1;
     }
     enforce_write_bound(*written, block.len(), declared_size)?;
     if let Some(h) = hasher.as_mut() {
@@ -536,22 +535,24 @@ async fn consume_block(
     Ok(())
 }
 
-async fn flush_remaining_cas_blocks(
+fn check_dedup_size(written: u64, incoming: usize, declared: u64) -> Result<()> {
+    let expected = declared.saturating_sub(written).min(CHUNK_SIZE as u64);
+    if incoming as u64 != expected {
+        bail!("put: expected {expected} bytes in dedup block, got {incoming}");
+    }
+    Ok(())
+}
+
+async fn write_cached_prefix(
     state: &mut DedupState,
     file: &mut tokio::fs::File,
     mut hasher: Option<&mut blake3::Hasher>,
     written: &mut u64,
     declared_size: u64,
 ) -> Result<()> {
-    while state.cursor < state.hashes.len() {
-        if state.is_missing(state.cursor) {
-            return Err(anyhow::anyhow!(
-                "client said block {} was missing but never sent it",
-                state.cursor
-            ));
-        }
+    while state.cursor < state.hashes.len() && !state.is_missing(state.cursor) {
         let cached = state.store.read(&state.hashes[state.cursor])?;
-        enforce_write_bound(*written, cached.len(), declared_size)?;
+        check_dedup_size(*written, cached.len(), declared_size)?;
         if let Some(h) = hasher.as_mut() {
             h.update(&cached);
         }
@@ -632,24 +633,21 @@ where
 {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-    let mut file = fs::File::from_std(filesystem.read(Path::new(path))?);
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        bail!("get_chunked: source is not a regular file");
-    }
+    let (file, snapshot) = filesystem.read(Path::new(path))?;
+    let mut file = fs::File::from_std(file);
     let requested_end = offset
         .checked_add(length)
         .ok_or_else(|| anyhow::anyhow!("get_chunked: requested range overflows u64"))?;
-    if requested_end > metadata.len() || (length == 0 && metadata.len() != 0) {
+    if requested_end > snapshot.len || (length == 0 && snapshot.len != 0) {
         bail!(
             "get_chunked: requested range {offset}..{requested_end} does not match source size {}",
-            metadata.len()
+            snapshot.len
         );
     }
     file.seek(std::io::SeekFrom::Start(offset)).await?;
 
     let mut remaining = length;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; remaining.min(CHUNK_SIZE as u64) as usize];
     while remaining > 0 {
         let want = remaining.min(CHUNK_SIZE as u64) as usize;
         let n = file.read(&mut buf[..want]).await?;
@@ -664,6 +662,7 @@ where
         framing.write_message(out, &frame).await?;
         remaining -= n as u64;
     }
+    filesystem.confirm_read(path, &snapshot)?;
     framing
         .write_message(out, &Message::Ok { hash: None })
         .await?;
@@ -690,7 +689,7 @@ pub(super) async fn handle_truncate(
 }
 
 pub(super) async fn handle_resume(filesystem: &RootFs, path: &str) -> Result<Message> {
-    let mut file = match filesystem.read(Path::new(path)) {
+    let (mut file, snapshot) = match filesystem.read(Path::new(path)) {
         Ok(file) => file,
         Err(error)
             if error
@@ -705,7 +704,7 @@ pub(super) async fn handle_resume(filesystem: &RootFs, path: &str) -> Result<Mes
         Err(error) => return Err(error),
     };
 
-    let size = file.metadata()?.len();
+    let size = snapshot.len;
     if size < CHUNK_SIZE as u64 {
         return Ok(Message::ResumeResponse {
             size,
@@ -719,12 +718,13 @@ pub(super) async fn handle_resume(filesystem: &RootFs, path: &str) -> Result<Mes
         file.seek(std::io::SeekFrom::Start(block_start))?;
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut hasher = blake3::Hasher::new();
-        let n = file.read(&mut buf)?;
-        hasher.update(&buf[..n]);
+        file.read_exact(&mut buf)?;
+        hasher.update(&buf);
         Ok(hasher.finalize().to_hex().to_string())
     })
     .await??;
 
+    filesystem.confirm_read(path, &snapshot)?;
     Ok(Message::ResumeResponse {
         size,
         block_hash: Some(block_hash),
@@ -768,6 +768,101 @@ mod tests {
         fn replace(&self) {
             std::fs::rename(self.root.join("ancestor"), self.root.join("retained")).unwrap();
             std::os::unix::fs::symlink(&self.outside, self.root.join("ancestor")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dedup_put_validates_count_block_length_and_hash_before_publication() {
+        use crate::core::protocol::{encode_message, Message};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("data");
+        std::fs::write(&target, b"keep").unwrap();
+        let filesystem = super::RootFs::new(&root).unwrap();
+        let digest = *blake3::hash(b"next").as_bytes();
+        for (hashes, data, ok) in [
+            (vec![], &b"next"[..], false),
+            (vec![digest; 2], b"next", false),
+            (vec![digest], b"xxx", false),
+            (vec![digest], b"nope", false),
+            (vec![digest], b"next", true),
+        ] {
+            let mut wire = encode_message(&Message::HaveBlocks {
+                block_size: super::CHUNK_SIZE as u32,
+                hashes,
+            });
+            wire.extend(encode_message(&Message::Data {
+                payload: data.to_vec(),
+            }));
+            wire.extend(encode_message(&Message::Done));
+            let result = super::handle_put(
+                &filesystem,
+                &crate::core::cas::Store::disabled(),
+                target.to_str().unwrap(),
+                super::PutOptions {
+                    declared_size: 4,
+                    offset: 0,
+                    overwrite: true,
+                    sync: false,
+                },
+                &mut Vec::new(),
+                &mut wire.as_slice(),
+                &mut crate::core::framing::Framing::plain(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                if ok { b"next" } else { b"keep" }
+            );
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resumed_put_discards_incomplete_suffixes_and_checks_the_offset() {
+        use crate::core::protocol::{encode_message, Message};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("data");
+        std::fs::write(&target, b"abc").unwrap();
+        let filesystem = super::RootFs::new(&root).unwrap();
+        for (offset, suffix, done, ok) in [
+            (3, &b"d"[..], false, false),
+            (3, b"d", true, false),
+            (3, b"defg", true, false),
+            (4, b"ef", true, false),
+            (3, b"def", true, true),
+        ] {
+            let mut wire = encode_message(&Message::Data {
+                payload: suffix.to_vec(),
+            });
+            if done {
+                wire.extend(encode_message(&Message::Done));
+            }
+            let result = super::handle_put(
+                &filesystem,
+                &crate::core::cas::Store::disabled(),
+                target.to_str().unwrap(),
+                super::PutOptions {
+                    declared_size: 6,
+                    offset,
+                    overwrite: true,
+                    sync: false,
+                },
+                &mut Vec::new(),
+                &mut wire.as_slice(),
+                &mut crate::core::framing::Framing::plain(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                if ok { &b"abcdef"[..] } else { b"abc" }
+            );
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         }
     }
 

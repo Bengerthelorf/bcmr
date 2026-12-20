@@ -3,86 +3,98 @@ use crate::core::checksum;
 use crate::core::error::BcmrError;
 use crate::core::io as durable_io;
 use crate::core::session::Session;
-use crate::core::traversal;
 use crate::ui::display::ActionType;
 
-use super::validate_direct_destination;
+use super::{validate_direct_destination, DestinationObservation};
+use crate::core::io::FileFingerprint;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 pub struct FileToOverwrite {
     pub path: PathBuf,
     pub is_dir: bool,
 }
 
-pub async fn check_overwrites(
-    sources: &[PathBuf],
-    dst: &Path,
-    recursive: bool,
-    _cli: &Commands,
-    excludes: &[regex::Regex],
-) -> std::result::Result<Vec<FileToOverwrite>, BcmrError> {
-    let plan = super::plan::plan_copy(
-        sources,
-        dst,
-        recursive,
-        _cli.is_no_deref() || matches!(_cli, Commands::Move { .. }),
-        excludes,
-    )
-    .await?;
-    Ok(plan.overwrites)
-}
+pub(crate) struct SelectedSources<'a>(Vec<(&'a Path, bool, FileFingerprint)>);
 
-fn get_total_size_sync(
-    sources: Vec<PathBuf>,
-    recursive: bool,
-    no_deref: bool,
-    excludes: Vec<regex::Regex>,
-) -> std::result::Result<u64, BcmrError> {
-    let mut total_size = 0u64;
-    for src in sources {
-        if traversal::is_copy_excluded(&src, &src, &excludes) {
-            continue;
-        }
-        let metadata = src.symlink_metadata()?;
-        if no_deref && metadata.file_type().is_symlink() {
-            continue;
-        }
-        if src.metadata()?.is_dir() && !recursive {
-            return Err(BcmrError::InvalidInput(format!(
-                "Source '{}' is a directory. Use -r flag for recursive copy.",
-                src.display()
-            )));
-        }
-        for entry in traversal::copy_walk(&src, recursive, 0, no_deref, &excludes) {
-            let entry = entry?;
-            if entry.file_type().is_file() {
-                total_size = total_size
-                    .checked_add(entry.metadata()?.len())
-                    .ok_or_else(|| {
-                        BcmrError::InvalidInput("selected source size exceeds u64".into())
-                    })?;
-            } else if !entry.file_type().is_dir() && !(no_deref && entry.file_type().is_symlink()) {
-                return Err(BcmrError::InvalidInput(format!(
-                    "unsupported source entry '{}'",
-                    entry.path().display()
-                )));
+impl<'a> SelectedSources<'a> {
+    fn read(path: &Path, link: bool) -> Result<FileFingerprint, BcmrError> {
+        crate::core::interrupt::check()?;
+        let metadata = if link {
+            path.symlink_metadata()
+        } else {
+            path.metadata()
+        };
+        match metadata {
+            Ok(metadata) if link == metadata.is_symlink() => {
+                Ok(FileFingerprint::from_metadata(&metadata))
             }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Err(BcmrError::SourceChanged(path.to_owned())),
         }
     }
-    Ok(total_size)
+
+    pub(crate) fn capture(
+        sources: impl Iterator<Item = (&'a Path, bool)>,
+    ) -> Result<Self, BcmrError> {
+        sources
+            .map(|(path, link)| Ok((path, link, Self::read(path, link)?)))
+            .collect::<Result<Vec<_>, BcmrError>>()
+            .map(Self)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), BcmrError> {
+        for &(path, link, ref previous) in &self.0 {
+            if &Self::read(path, link)? != previous {
+                return Err(BcmrError::SourceChanged(path.to_owned()));
+            }
+        }
+        Ok(())
+    }
 }
 
-pub async fn get_total_size(
-    sources: &[PathBuf],
-    recursive: bool,
-    _cli: &Commands,
-    excludes: &[regex::Regex],
-) -> std::result::Result<u64, BcmrError> {
-    let sources = sources.to_vec();
-    let excludes = excludes.to_vec();
+pub(crate) struct OverwriteApproval(HashMap<PathBuf, Option<DestinationObservation>>);
 
-    let no_deref = _cli.is_no_deref() || matches!(_cli, Commands::Move { .. });
-    tokio::task::spawn_blocking(move || get_total_size_sync(sources, recursive, no_deref, excludes))
-        .await?
+impl OverwriteApproval {
+    pub(crate) fn confirm<'a>(
+        targets: impl Iterator<Item = (&'a Path, bool)> + Clone,
+    ) -> anyhow::Result<Self> {
+        let mut observed = HashMap::new();
+        let mut files = Vec::new();
+        for (path, is_dir) in targets.clone() {
+            crate::core::interrupt::check()?;
+            let entry = DestinationObservation::capture_for_replacement(path)?;
+            if entry.is_some() {
+                files.push(FileToOverwrite {
+                    path: path.to_path_buf(),
+                    is_dir,
+                });
+            }
+            observed.insert(path.to_path_buf(), entry);
+        }
+        let approval = Self(observed);
+        if !files.is_empty() {
+            if !crate::app::prompts::confirm_overwrite(&files)? {
+                return Err(BcmrError::Cancelled.into());
+            }
+            for (path, _) in targets {
+                crate::core::interrupt::check()?;
+                approval.check(path)?;
+            }
+        }
+        Ok(approval)
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), BcmrError> {
+        let matches = match self.0.get(path) {
+            Some(Some(observed)) => observed.matches_path(path)?,
+            Some(None) => DestinationObservation::capture_for_replacement(path)?.is_none(),
+            None => false,
+        };
+        if !matches {
+            return Err(BcmrError::DestinationChanged(path.to_path_buf()));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn is_normal_write(cli: &Commands) -> bool {
@@ -149,6 +161,12 @@ pub(super) fn determine_dry_run_action(
     }
 
     if cli.is_append() {
+        if dst_len <= src_len
+            && (cli.is_verify() || matches!(cli, Commands::Move { .. }))
+            && checksum::calculate_hash(dst)? != checksum::calculate_partial_hash(src, dst_len)?
+        {
+            return Err(BcmrError::VerificationError(dst.to_owned()));
+        }
         if dst_len == src_len {
             return Ok(ActionType::Skip);
         } else if dst_len < src_len {

@@ -50,6 +50,17 @@ class ConfigDoctorTests(unittest.TestCase):
         self.assertEqual(len(checks), 1, report)
         return result, report, checks[0]
 
+    def test_doctor_distinguishes_redirected_dumb_and_no_color(self):
+        for term, no_color, detail in (("xterm", "", "stdout is not a terminal"),
+                                       ("unknown", "", "terminal capabilities"),
+                                       ("dumb", "", "terminal capabilities"),
+                                       ("xterm", "1", "NO_COLOR")):
+            with self.subTest(term=term, no_color=no_color):
+                self.env.update(TERM=term, NO_COLOR=no_color)
+                _, report, _ = self.config_check()
+                color = next(check for check in report["local"] if check["label"] == "color env")
+                self.assertIn(detail, color["detail"])
+
     def test_help_and_versions_recover_from_malformed_config(self):
         path = self.write_config("bad.toml", "[unterminated\n")
         self.env["BCMR_CONFIG"] = str(path)
@@ -149,6 +160,109 @@ class ConfigDoctorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("failed to parse configuration", result.stderr)
         self.assertFalse((self.root / "destination").exists())
+
+    def test_config_must_be_the_exact_named_regular_file(self):
+        source = self.write_config("source", "source data")
+        self.env["BCMR_JOBS_DIR"] = str(self.root / "jobs")
+        for name in ("directory.toml", "pipe.toml"):
+            path = self.root / name
+            if name.startswith("pipe"):
+                os.mkfifo(path)
+            else:
+                path.mkdir()
+            self.write_config(name + ".toml", '[paths]\nother = "unintended"\n')
+            for mode in ("explicit", "environment", "doctor"):
+                with self.subTest(name=name, mode=mode):
+                    self.env["BCMR_CONFIG"] = str(path)
+                    if mode == "doctor":
+                        _, _, check = self.config_check()
+                        self.assertEqual(check["status"], "fail", check)
+                        self.assertIn("regular file", check["detail"])
+                        continue
+                    flags = ["--config", path] if mode == "explicit" else []
+                    result = self.run_bcmr("--json", *flags, "--background", "move", source, "@other")
+                    self.assertEqual(result.returncode, 64 if flags else 2, result)
+                    self.assertIn("regular file", json.loads(result.stdout)["error"])
+                    self.assertFalse(list((self.root / "jobs").glob("*")))
+                    self.assertFalse((self.root / "unintended").exists())
+                    self.assertEqual(source.read_text(), "source data")
+
+    def test_config_syntax_errors_do_not_echo_source_lines(self):
+        secret = "not-for-error-output"
+        path = self.write_config("broken.toml", f'[paths]\ndemo="{secret}"oops\n')
+        self.env["BCMR_CONFIG"] = str(path)
+        for args in (("--config", path, "copy", "source", "dest"),
+                     ("copy", "source", "dest"), ("doctor",)):
+            with self.subTest(args=args):
+                result = self.run_bcmr("--json", *args)
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertNotIn(secret, result.stdout + result.stderr)
+                self.assertIn("line 2", result.stdout)
+
+    def test_config_is_bounded_and_utf8_is_not_lossy(self):
+        path = self.root / "config.toml"
+        for content in (b"#" + b"x" * (4 * 1024 * 1024), b'[paths]\nname="bad\xff"\n'):
+            path.write_bytes(content)
+            result = self.run_bcmr("--json", "--config", path, "copy", "-n", "src", "@name")
+            self.assertEqual(result.returncode, 64, result)
+            self.assertEqual(json.loads(result.stdout)["error_kind"], "invalid_input")
+        path.write_bytes(b'\xef\xbb\xbf[paths]\nname="correct"\n')
+        (self.root / "src").write_bytes(b"data")
+        result = self.run_bcmr("--json", "--config", path, "copy", "-n", "src", "@name")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(json.loads(result.stdout.splitlines()[0])["destination"], "correct")
+
+    def test_invalid_transfer_modes_fail_before_writes_or_submission(self):
+        (self.root / "source").write_bytes(b"unchanged")
+        self.env["BCMR_JOBS_DIR"] = str(self.root / "jobs")
+        for section, key, value in (("copy", "reflink", "disbale"),
+                                    ("copy", "sparse", "forse"),
+                                    ("scp", "compression", "of")):
+            with self.subTest(section=section, key=key):
+                path = self.write_config("modes.toml", f'[{section}]\n{key} = "{value}"\n')
+                _, _, check = self.config_check("--config", path)
+                self.assertEqual(check["status"], "fail", check)
+                self.assertIn(section + "." + key, check["detail"])
+                for flags in ([], ["--background"]):
+                    result = self.run_bcmr("--json", "--config", path, *flags,
+                                           "copy", "source", "destination")
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertEqual(result.stderr, "")
+                    event = json.loads(result.stdout)
+                    self.assertEqual(event["error_kind"], "invalid_input")
+                    self.assertIn(section + "." + key, event["error"])
+                    self.assertFalse((self.root / "destination").exists())
+                    self.assertFalse(list((self.root / "jobs").glob("*")))
+        self.assertEqual((self.root / "source").read_bytes(), b"unchanged")
+
+    def test_incompatible_layout_is_rejected_before_preview_fanout_or_submission(self):
+        (self.root / "source").write_bytes(b"unchanged")
+        self.env["BCMR_JOBS_DIR"] = str(self.root / "jobs")
+        path = self.write_config("modes.toml", '[copy]\nreflink = "force"\n')
+        for extra in ("--sparse=force", "--resume", "--append", "--strict",
+                      "--bandwidth-limit=1MiB"):
+            for flags in ([], ["--dry-run"], ["--background"]):
+                with self.subTest(extra=extra, flags=flags):
+                    result = self.run_bcmr("--json", "--config", path, "copy", *flags,
+                                           extra, "source", "--to", "one", "--to", "two")
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertEqual(result.stderr, "")
+                    event = json.loads(result.stdout)
+                    self.assertEqual(event["error_kind"], "invalid_input")
+                    self.assertIn("--reflink=force is incompatible", event["error"])
+                    self.assertFalse((self.root / "one").exists())
+                    self.assertFalse((self.root / "two").exists())
+                    self.assertFalse(list((self.root / "jobs").glob("*")))
+        self.assertEqual((self.root / "source").read_bytes(), b"unchanged")
+
+    def test_transfer_modes_keep_case_insensitive_never_aliases(self):
+        path = self.write_config("modes.toml", '[copy]\nreflink = "NEVER"\nsparse = "never"\n'
+                                 '[scp]\ncompression = "Never"\n')
+        (self.root / "source").write_bytes(b"file")
+        result = self.run_bcmr("--json", "--config", path, "copy", "-V", "source", "out")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.root / "out").read_bytes(), b"file")
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]).get("bytes_reflinked", 0), 0)
 
     def test_literal_config_filename_after_separator_copies_normally(self):
         (self.root / "--config").write_text("literal config filename\n")
@@ -264,6 +378,70 @@ class ConfigDoctorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.root / "destination/payload").read_text(),
                          "copied by profile\n")
+
+    def test_malformed_selectors_cannot_discard_dry_run_or_choose_a_different_layer(self):
+        self.env["BCMR_JOBS_DIR"] = str(self.root / "jobs")
+        config = self.write_config("one.toml", '[profile.work]\ndefault_args = ["-V"]\n'
+                                   '[host.fixture]\ndefault_args = []\n')
+        other = self.write_config("two.toml", '[profile.work]\ndefault_args = ["-p"]\n')
+        (self.root / "src").write_bytes(b"preserve")
+        for flags in ([], ["--background"]):
+            for args in (("--profile", "work", "copy", "src", "out", "--profile", "--dry-run"),
+                         ("--profile=work", "copy", "--profile=work", "src", "out"),
+                         ("copy", "src", "out", "--profile"),
+                         ("copy", "--config=" + str(other), "src", "out")):
+                with self.subTest(args=args, flags=flags):
+                    result = self.run_bcmr("--json", "--config", config, *flags, *args)
+                    self.assertEqual(result.returncode, 2, result)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(json.loads(result.stdout)["error_kind"], "invalid_input")
+                    self.assertFalse((self.root / "out").exists())
+                    self.assertFalse(list((self.root / "jobs").glob("*")))
+
+    def test_default_boundaries_protect_operands_and_explicit_dry_run(self):
+        self.env["BCMR_JOBS_DIR"] = str(self.root / "jobs")
+        (self.root / "source").write_bytes(b"preserve")
+        (self.root / "--dry-run").write_bytes(b"literal")
+        for defaults, args in ((["--"], ["copy", "--dry-run", "out"]),
+                               (["--to"], ["move", "out", "source"]),
+                               (["-pe"], ["move", "exclude", "source", "out"]),
+                               (["--exclude"], ["copy", "exclude", "source", "out"]),
+                               (["source"], ["move", "out"]),
+                               (["--profile=other"], ["copy", "source", "out"]),
+                               (["--config=other.toml"], ["copy", "source", "out"])):
+            config = self.write_config("defaults.toml",
+                                       f'[profile.work]\ndefault_args = {json.dumps(defaults)}\n')
+            for flags in ([], ["--background"]):
+                with self.subTest(defaults=defaults, flags=flags):
+                    result = self.run_bcmr("--json", "--config", config, "--profile", "work",
+                                           *flags, *args)
+                    self.assertEqual(result.returncode, 64, result)
+                    event = json.loads(result.stdout)
+                    self.assertEqual(event["error_kind"], "invalid_input")
+                    self.assertIn("default_args", event["error"])
+                    self.assertFalse(list((self.root / "jobs").glob("*")))
+                    self.assertFalse((self.root / "out").exists())
+                    self.assertEqual((self.root / "source").read_bytes(), b"preserve")
+
+    def test_optional_default_values_never_consume_the_first_filename(self):
+        config = self.write_config("defaults.toml",
+                                   '[profile.work]\ndefault_args = ["--sparse", "--reflink"]\n')
+        (self.root / "auto").write_bytes(b"file")
+        result = self.run_bcmr("--json", "--config", config, "copy", "--profile=work",
+                               "auto", "out")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual((self.root / "out").read_bytes(), b"file")
+
+    def test_profile_between_optional_flag_and_operand_keeps_every_source(self):
+        config = self.write_config("defaults.toml", '[profile.work]\ndefault_args = ["-V"]\n')
+        for source in ("auto", "other"):
+            (self.root / source).write_text(source)
+        result = self.run_bcmr("--json", "--config", config, "copy", "--sparse", "--profile=work",
+                               "auto", "other", "out/")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])["items_done"], 2)
+        for source in ("auto", "other"):
+            self.assertEqual((self.root / "out" / source).read_text(), source)
 
 
 if __name__ == "__main__":

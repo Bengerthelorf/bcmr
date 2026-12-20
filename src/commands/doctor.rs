@@ -75,12 +75,14 @@ pub async fn run(hosts: &[String], json: bool) -> Result<()> {
 
     if json {
         let envelope = serde_json::json!({
+            "schema_version": crate::ui::json::SCHEMA_VERSION,
+            "command": "doctor",
             "bcmr_version": env!("CARGO_PKG_VERSION"),
             "local": local,
             "hosts": host_reports,
             "ok": ok,
         });
-        println!("{}", envelope);
+        crate::ui::json::write_line(&envelope)?;
     } else {
         print_human(env!("CARGO_PKG_VERSION"), &local, &host_reports);
     }
@@ -99,26 +101,17 @@ fn report_is_ok(local: &[Check], hosts: &[HostReport]) -> bool {
 }
 
 async fn run_all_host_checks(hosts: &[String]) -> Vec<HostReport> {
-    use tokio::task::JoinSet;
-
-    if hosts.is_empty() {
-        return Vec::new();
-    }
-    let mut set: JoinSet<(usize, HostReport)> = JoinSet::new();
-    for (i, host) in hosts.iter().enumerate() {
-        let host = host.clone();
-        set.spawn(async move {
+    use futures::stream::{self, StreamExt};
+    // Bound child processes and retain a report for every requested host,
+    // in input order, even when a probe fails.
+    stream::iter(hosts.iter().cloned())
+        .map(|host| async move {
             let checks = run_host_checks(&host).await;
-            (i, HostReport { host, checks })
-        });
-    }
-    let mut slots: Vec<Option<HostReport>> = (0..hosts.len()).map(|_| None).collect();
-    while let Some(joined) = set.join_next().await {
-        if let Ok((i, rep)) = joined {
-            slots[i] = Some(rep);
-        }
-    }
-    slots.into_iter().flatten().collect()
+            HostReport { host, checks }
+        })
+        .buffered(8)
+        .collect()
+        .await
 }
 
 fn print_human(version: &str, local: &[Check], hosts: &[HostReport]) {
@@ -135,7 +128,7 @@ fn print_human(version: &str, local: &[Check], hosts: &[HostReport]) {
     } else {
         for h in hosts {
             println!();
-            println!("{}:", h.host);
+            println!("{}:", crate::ui::utils::terminal_text(&h.host));
             for c in &h.checks {
                 print_check(c, "  ", ascii);
             }
@@ -152,12 +145,17 @@ fn print_check(c: &Check, indent: &str, ascii: bool) {
         "{}{} {}: {}",
         indent,
         c.status.glyph(ascii),
-        c.label,
-        c.detail
+        crate::ui::utils::terminal_text(&c.label),
+        crate::ui::utils::terminal_text(&c.detail)
     );
     if let Some(rec) = &c.recommend {
         let arrow = if ascii { "->" } else { "→" };
-        println!("{}  {} {}", indent, arrow, rec);
+        println!(
+            "{}  {} {}",
+            indent,
+            arrow,
+            crate::ui::utils::terminal_text(rec)
+        );
     }
 }
 
@@ -252,15 +250,23 @@ fn check_color_env() -> Check {
     if crate::ui::progress::terminal_controls_disabled_by_env() {
         Check::ok(
             "color env",
-            "terminal controls and color disabled (TERM=\"dumb\")",
+            "terminal controls and color disabled by terminal capabilities",
         )
     } else if crate::ui::progress::color_disabled_by_env() {
         Check::ok(
             "color env",
-            "color disabled by NO_COLOR; uncolored inline progress remains available",
+            "color disabled by NO_COLOR; inline progress requires an interactive terminal",
+        )
+    } else if !std::io::stdout().is_terminal() {
+        Check::ok(
+            "color env",
+            "stdout is not a terminal; no live progress or color",
         )
     } else {
-        Check::ok("color env", "color and terminal controls enabled")
+        Check::ok(
+            "color env",
+            "terminal supports color; progress also depends on mode and window size",
+        )
     }
 }
 
@@ -302,14 +308,22 @@ async fn ssh_probe(host: &str) -> std::result::Result<RemoteProbe, String> {
                bash -lc 'command -v bcmr 2>/dev/null' 2>/dev/null; \
                echo '---version---'; \
                bcmr --version 2>/dev/null || bash -lc 'bcmr --version 2>/dev/null' 2>/dev/null || true";
-    let output = Command::new("ssh")
+    crate::core::ssh_options::validate_target(host).map_err(|error| error.to_string())?;
+    let mut probe = Command::new("ssh");
+    probe
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args(crate::core::transport::ssh::FRESH_SESSION_ARGS)
         .args(crate::core::ssh_options::extra_args(host))
+        .arg("--")
         .arg(crate::core::ssh_options::destination_arg(host))
-        .arg(cmd)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .arg(cmd);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        crate::core::remote::capture_metadata(&mut probe),
+    )
+    .await
+    .map_err(|_| "SSH diagnostic probe timed out after 30 seconds".to_owned())?
+    .map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).to_string());
     }

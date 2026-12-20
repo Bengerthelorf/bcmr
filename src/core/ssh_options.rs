@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -17,6 +18,31 @@ pub struct SshOptions {
 }
 
 static OPTIONS: LazyLock<RwLock<SshOptions>> = LazyLock::new(|| RwLock::new(SshOptions::default()));
+
+static BATCH_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Machine-readable commands, background jobs and shell completion must
+/// never block on an SSH prompt even when they inherited a controlling TTY.
+pub fn set_batch_only(enabled: bool) {
+    BATCH_ONLY.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn debug_stderr() -> bool {
+    !BATCH_ONLY.load(Ordering::Relaxed)
+        && std::env::var("BCMR_DEBUG_SSH_STDERR").is_ok_and(|v| v == "1")
+}
+
+pub(crate) fn host_key_failed(lowercase: &str) -> bool {
+    lowercase.contains("host key verification failed")
+        || lowercase.contains("remote host identification has changed")
+        || lowercase.contains("host key revoked")
+        || lowercase.contains("revoked host key detected")
+}
+
+pub(crate) fn allow_prompt() -> bool {
+    use std::io::IsTerminal;
+    !BATCH_ONLY.load(Ordering::Relaxed) && std::io::stdin().is_terminal()
+}
 
 /// Configure once at CLI startup, before any bookmark or source expansion.
 pub fn configure(options: SshOptions) {
@@ -68,6 +94,25 @@ pub fn extra_args(target: &str) -> Vec<String> {
     args_for(target, &snapshot())
 }
 
+/// Validate a host operand before passing it to an SSH-family executable.
+/// A leading dash must never add options, even after the CLI's own "--".
+pub fn validate_target(target: &str) -> Result<(), super::error::BcmrError> {
+    fn invalid(name: &str) -> bool {
+        name.is_empty()
+            || name.starts_with('-')
+            || name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    }
+    if invalid(target)
+        || (target.starts_with("ssh://")
+            && uri_endpoint(target).is_none_or(|remote| invalid(&remote.host)))
+    {
+        return Err(super::error::BcmrError::InvalidInput(format!(
+            "invalid SSH target: {target:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Destination for the actual OpenSSH process; pool/cache keys keep `target`.
 pub fn destination_arg(target: &str) -> String {
     uri_endpoint(target).map_or_else(|| target.to_owned(), |remote| remote.host)
@@ -114,7 +159,9 @@ pub(crate) struct PeerIdentity {
 static PEERS: LazyLock<tokio::sync::Mutex<HashMap<String, Option<PeerIdentity>>>> =
     LazyLock::new(Default::default);
 
-async fn bounded_ssh_output(mut command: tokio::process::Command) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) async fn bounded_ssh_output(
+    mut command: tokio::process::Command,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     const LIMIT: u64 = 64 * 1024;

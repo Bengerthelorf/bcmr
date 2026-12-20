@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::SystemTime;
@@ -506,13 +507,6 @@ mod scoped {
         inode: u64,
     }
 
-    fn lower_hex(bytes: &[u8], length: usize) -> bool {
-        bytes.len() == length
-            && bytes
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-    }
-
     fn collect_blobs(
         directory: &File,
         relative: &mut Vec<OsString>,
@@ -625,7 +619,13 @@ pub fn set_root_override(p: Option<PathBuf>) {
     *ROOT_OVERRIDE.write().unwrap() = p;
 }
 
-#[allow(dead_code)] // Retained local-CAS library API; serve uses the scoped Store.
+fn lower_hex(bytes: &[u8], length: usize) -> bool {
+    bytes.len() == length
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
 fn path_for(hash: &[u8; 32]) -> PathBuf {
     let hex = blake3::Hash::from_bytes(*hash).to_hex();
     cas_root()
@@ -634,51 +634,87 @@ fn path_for(hash: &[u8; 32]) -> PathBuf {
         .join(format!("{}.blk", &hex[4..]))
 }
 
-#[allow(dead_code)] // Retained local-CAS library API; serve uses the scoped Store.
-pub fn has(hash: &[u8; 32]) -> bool {
-    path_for(hash).exists()
+/// The local API stores opaque blocks. Serve data uses the separate scoped
+/// store above. Never follow a link placed in a shard or at a block name.
+fn local_path(hash: &[u8; 32], create: bool) -> io::Result<PathBuf> {
+    let path = path_for(hash);
+    let parent = path.parent().expect("local CAS path has two shards");
+    let first = parent.parent().expect("local CAS path has a first shard");
+    if create {
+        std::fs::create_dir_all(first.parent().expect("CAS root"))?;
+    }
+    for dir in [first, parent] {
+        if create {
+            match std::fs::create_dir(dir) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+        }
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid CAS shard",
+            ));
+        }
+    }
+    Ok(path)
 }
 
-#[allow(dead_code)] // Retained local-CAS library API; serve uses the scoped Store.
+fn local_blob(path: &Path) -> io::Result<std::fs::File> {
+    super::io::open_regular(path)
+}
+
+fn touch_local(file: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !file.metadata().is_ok_and(|metadata| metadata.nlink() == 1) {
+            return;
+        }
+    }
+    let _ = file.set_modified(SystemTime::now());
+}
+
+#[allow(dead_code)] // Retained local-CAS library API.
+pub fn has(hash: &[u8; 32]) -> bool {
+    local_path(hash, false)
+        .and_then(|path| local_blob(&path))
+        .is_ok()
+}
+
+#[allow(dead_code)] // Retained local-CAS library API.
 pub fn read(hash: &[u8; 32]) -> io::Result<Vec<u8>> {
-    let p = path_for(hash);
-    let data = std::fs::read(&p)?;
-    let now = filetime::FileTime::from_system_time(SystemTime::now());
-    let _ = filetime::set_file_mtime(&p, now);
+    use std::io::Read;
+    let mut file = local_blob(&local_path(hash, false)?)?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    touch_local(&file);
     Ok(data)
 }
 
-#[allow(dead_code)] // Retained local-CAS library API; serve uses the scoped Store.
+#[allow(dead_code)] // Retained local-CAS library API.
 pub fn write(hash: &[u8; 32], data: &[u8]) -> io::Result<()> {
-    let dst = path_for(hash);
-    if dst.exists() {
-        let now = filetime::FileTime::from_system_time(SystemTime::now());
-        let _ = filetime::set_file_mtime(&dst, now);
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = unique_tmp_path(&dst);
-    std::fs::write(&tmp, data)?;
-    match std::fs::rename(&tmp, &dst) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if dst.exists() {
-                Ok(())
-            } else {
-                Err(e)
-            }
+    use std::io::Write;
+    let dst = local_path(hash, true)?;
+    match local_blob(&dst) {
+        Ok(existing) => {
+            touch_local(&existing);
+            return Ok(());
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-}
-
-#[allow(dead_code)] // Helper for the retained local-CAS write API.
-fn unique_tmp_path(dst: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dst.with_extension(format!("blk.tmp.{}.{}", std::process::id(), n))
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".blk.tmp.")
+        .tempfile_in(dst.parent().expect("local CAS shard"))?;
+    tmp.write_all(data)?;
+    match tmp.persist_noclobber(&dst) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            local_blob(&dst).map(|file| touch_local(&file))
+        }
+        Err(e) => Err(e.error),
+    }
 }
 
 pub fn cap_bytes() -> Option<u64> {
@@ -695,7 +731,7 @@ fn compute_cap() -> Option<u64> {
         Some(n) => n,
         None => 1024,
     };
-    Some(mb * 1024 * 1024)
+    Some(mb.saturating_mul(1024 * 1024))
 }
 
 #[cfg(test)]
@@ -712,8 +748,8 @@ pub fn evict_to_cap(cap: u64) -> io::Result<u64> {
 
     let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let mut total: u64 = 0;
-    walk_blobs(&root, &mut |path, size, mtime| {
-        total += size;
+    walk_blobs(&root, 0, &mut |path, size, mtime| {
+        total = total.saturating_add(size);
         entries.push((mtime, size, path));
     })?;
 
@@ -729,14 +765,14 @@ pub fn evict_to_cap(cap: u64) -> io::Result<u64> {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
-            freed += size;
+            freed = freed.saturating_add(size);
         }
     }
     Ok(freed)
 }
 
 #[allow(dead_code)] // Helper for the retained local-CAS capacity API.
-fn walk_blobs<F>(dir: &std::path::Path, sink: &mut F) -> io::Result<()>
+fn walk_blobs<F>(dir: &std::path::Path, depth: usize, sink: &mut F) -> io::Result<()>
 where
     F: FnMut(PathBuf, u64, SystemTime),
 {
@@ -747,13 +783,19 @@ where
     };
     for entry in read.flatten() {
         let ft = entry.file_type()?;
-        if ft.is_dir() {
-            walk_blobs(&entry.path(), sink)?;
-        } else if ft.is_file() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        // Only aa/bb/<60 lowercase hex digits>.blk belongs to the local
+        // cache. Other namespaces, especially serve caches, have separate caps.
+        if depth < 2 && ft.is_dir() && lower_hex(bytes, 2) {
+            walk_blobs(&entry.path(), depth + 1, sink)?;
+        } else if depth == 2
+            && ft.is_file()
+            && bytes
+                .strip_suffix(b".blk")
+                .is_some_and(|stem| lower_hex(stem, 60))
+        {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("blk") {
-                continue;
-            }
             let md = entry.metadata()?;
             let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             sink(path, md.len(), mtime);
@@ -859,6 +901,52 @@ mod tests {
         assert!(!has(&h_mid));
         assert!(has(&h_new), "newest blob should survive eviction");
 
+        clear_root();
+    }
+
+    #[test]
+    fn local_eviction_leaves_other_namespaces_and_unrelated_blocks_alone() {
+        let _guard = lock_cas();
+        let root = isolated_cas();
+        let key = unique_hash();
+        write(&key, b"test").unwrap();
+        let beside = path_for(&key).with_file_name("important.blk");
+        let other = root
+            .path()
+            .join("serve/aa/bb")
+            .join(format!("{}.blk", "0".repeat(60)));
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for path in [&beside, &other] {
+            std::fs::write(path, b"keep").unwrap();
+        }
+        assert_eq!(evict_to_cap(0).unwrap(), 4);
+        assert!(!has(&key));
+        for path in [&beside, &other] {
+            assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        }
+        clear_root();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_cache_refuses_linked_block_or_shard() {
+        use std::os::unix::fs::symlink;
+        let _guard = lock_cas();
+        let root = isolated_cas();
+        let key = unique_hash();
+        let path = local_path(&key, true).unwrap();
+        let unrelated = root.path().join("unrelated");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        symlink(&unrelated, &path).unwrap();
+        assert!(!has(&key));
+        assert!(read(&key).is_err());
+        assert!(write(&key, b"new").is_err());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        symlink(root.path(), path.parent().unwrap()).unwrap();
+        assert!(write(&key, b"new").is_err());
+        assert!(!root.path().join(path.file_name().unwrap()).exists());
         clear_root();
     }
 

@@ -4,6 +4,7 @@
 Only the external SSH boundary is replaced. Run with
 BCMR=/absolute/path/to/bcmr python3 tests/star_copy_test.py.
 """
+import json
 import os
 from pathlib import Path
 import shlex
@@ -16,6 +17,54 @@ from shell_test_utils import with_system_zsh_fpath
 
 BCMR = str(Path(os.environ.get("BCMR", "target/debug/bcmr")).resolve())
 ZSH = shutil.which("zsh")
+
+
+def inject_transport_before_exec(test, code):
+    ssh = test.bin / "ssh"
+    content = ssh.read_text()
+    marker = "# OpenSSH joins command arguments and executes them with the login shell."
+    test.assertIn(marker, content)
+    ssh.write_text(content.replace(marker, code + "\n" + marker))
+
+
+def delay_relay_verification(test):
+    inject_transport_before_exec(test, """
+if host == 'fixture' and any(word.startswith('head -c ') for word in words):
+    import time
+    time.sleep(1.25)
+""")
+
+
+def assert_inflight_rewrite_refused(test, source, *operands):
+    source.write_bytes(os.urandom(768 * 1024))
+    os.utime(source, (1_500_000_000, 1_500_000_000))
+    args = [BCMR, "--json", "copy", "-fyV", "--compress=none", "--bandwidth-limit=640KiB", *operands]
+    with subprocess.Popen(args, cwd=test.local, env=test.env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as child:
+        changed = False
+        events = []
+        try:
+            for line in child.stdout:
+                event = json.loads(line)
+                events.append(event)
+                if (not changed and event["type"] == "progress"
+                        and 0 < event["bytes_done"] < event["bytes_total"]):
+                    with source.open("r+b") as stream:
+                        stream.write(b"new head")
+                        stream.seek(-8, os.SEEK_END)
+                        stream.write(b"new tail")
+                    os.utime(source, (1_500_000_000, 1_500_000_000))
+                    changed = True
+            test.assertTrue(changed, events)
+            test.assertEqual(child.wait(timeout=8), 2, events[-1])
+            test.assertEqual(child.stderr.read(), "")
+        finally:
+            if child.poll() is None:
+                child.kill()
+    test.assertEqual(sum(event["type"] == "result" for event in events), 1)
+    test.assertEqual(events[-1]["error_kind"], "source_changed")
+    test.assertNotIn("verified", events[-1])
+    return events[-1]
 
 
 @unittest.skipUnless(os.name == "posix", "requires POSIX filesystem and shell")

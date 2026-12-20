@@ -3,7 +3,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
     decode_message, encode_message, validate_content_block_size, validate_data_message, Message,
-    TYPE_DATA,
+    MAX_FRAME_SIZE, TYPE_DATA,
 };
 
 pub async fn write_message<W: AsyncWriteExt + Unpin>(
@@ -17,21 +17,26 @@ pub async fn write_message<W: AsyncWriteExt + Unpin>(
         writer.write_all(&frame).await
     } else {
         let frame = encode_message(msg);
+        if frame.len() - 4 > MAX_FRAME_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "protocol frame exceeds size limit",
+            ));
+        }
         writer.write_all(&frame).await
     }
 }
 
 pub async fn read_message<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<Option<Message>> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let n = reader.read(&mut len_buf).await?;
+    if n == 0 {
+        return Ok(None);
     }
+    reader.read_exact(&mut len_buf[n..]).await?;
 
     let payload_len = u32::from_le_bytes(len_buf) as usize;
 
-    const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
     if payload_len > MAX_FRAME_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -72,15 +77,26 @@ pub async fn read_message<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result
         return Ok(Some(Message::Data { payload: data }));
     }
 
-    let mut payload = vec![0u8; payload_len];
-    payload[0] = msg_type[0];
-    reader.read_exact(&mut payload[1..]).await?;
-
-    let mut frame = Vec::with_capacity(4 + payload_len);
-    frame.extend_from_slice(&len_buf);
-    frame.extend_from_slice(&payload);
+    let mut frame = vec![0u8; 4 + payload_len];
+    frame[..4].copy_from_slice(&len_buf);
+    frame[4] = msg_type[0];
+    reader.read_exact(&mut frame[5..]).await?;
 
     decode_message(&frame)
         .map(Some)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed protocol message"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_eof_between_complete_frames_is_clean() {
+        assert!(read_message(&mut &[][..]).await.unwrap().is_none());
+        for n in 1..4 {
+            let error = read_message(&mut &[1u8; 4][..n]).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
 }

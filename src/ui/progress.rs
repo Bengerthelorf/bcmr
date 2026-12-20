@@ -2,95 +2,130 @@ use crate::cli::ProgressMode;
 use crate::ui::inline::InlineProgress;
 use crate::ui::json::JsonProgress;
 use crate::ui::state::ProgressData;
-use crate::ui::tui::TuiProgress;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
 
 pub trait ProgressRenderer: Send {
-    fn inc_current(&mut self, delta: u64);
+    fn data_mut(&mut self) -> Option<&mut ProgressData>;
     fn finish(&mut self) -> io::Result<()>;
-
-    fn set_cancellation(&mut self, _cancellation: crate::ui::runner::ProgressCancellation) {}
-
     fn finish_err(&mut self, _msg: &str) -> io::Result<()> {
         self.finish()
     }
 
-    fn set_total_items(&mut self, _total: usize) {}
-    fn inc_items_processed(&mut self) {}
-    fn set_current_file(&mut self, _file_name: &str, _file_size: u64) {}
-    fn inc_skipped(&mut self, delta: u64) {
-        self.inc_current(delta);
-    }
-    fn set_operation_type(&mut self, _operation: &str) {}
-    fn set_total_bytes(&mut self, _total: u64) {}
-    fn set_scanning(&mut self, _scanning: bool) {}
-    fn set_files_found(&mut self, _count: u64) {}
-
-    fn set_parallel_mode(&mut self, _worker_count: usize) {}
-    fn update_worker(&mut self, _slot: usize, _file_name: &str, _file_size: u64, _progress: u64) {}
-    fn finish_worker(&mut self, _slot: usize) {}
-
-    fn set_verify_mode(&mut self, _on: bool) {}
-    fn inc_reflink(&mut self) {}
-
-    fn tick(&mut self) {}
-}
-
-struct SilentProgress;
-
-impl ProgressRenderer for SilentProgress {
-    fn inc_current(&mut self, _delta: u64) {}
-    fn finish(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct PlainTextProgress {
-    data: ProgressData,
-}
-
-impl PlainTextProgress {
-    fn new(total_bytes: u64) -> Self {
-        Self {
-            data: ProgressData::new(total_bytes),
+    // Renderers share one accounting model. Rendering is driven by the
+    // ticker, independent of packet size or how many files complete per tick.
+    fn set_total_items(&mut self, total: usize) {
+        if let Some(d) = self.data_mut() {
+            d.items_total = Some(total);
         }
     }
+    fn inc_items_processed(&mut self) {
+        if let Some(d) = self.data_mut() {
+            d.items_processed += 1;
+        }
+    }
+    fn set_current_file(&mut self, name: &str, size: u64) {
+        if let Some(d) = self.data_mut() {
+            d.set_file(name, size, 0);
+        }
+    }
+    fn inc_current(&mut self, delta: u64) {
+        if let Some(d) = self.data_mut() {
+            d.current_bytes = d.current_bytes.saturating_add(delta);
+            d.current_file_progress = d
+                .current_file_progress
+                .saturating_add(delta)
+                .min(d.current_file_size);
+        }
+    }
+    fn inc_skipped(&mut self, delta: u64) {
+        if let Some(d) = self.data_mut() {
+            d.inc_skipped(delta);
+        }
+    }
+    fn set_operation_type(&mut self, operation: &str) {
+        if let Some(d) = self.data_mut() {
+            operation.clone_into(&mut d.operation_type);
+            d.files_only = !matches!(operation, "Removing" | "Moving");
+        }
+    }
+    fn set_total_bytes(&mut self, total: u64) {
+        if let Some(d) = self.data_mut() {
+            d.total_bytes = total;
+        }
+    }
+    fn set_scanning(&mut self, scanning: bool) {
+        if let Some(d) = self.data_mut() {
+            d.scanning = scanning;
+        }
+    }
+    fn set_files_found(&mut self, count: u64) {
+        if let Some(d) = self.data_mut() {
+            d.files_found = count;
+        }
+    }
+    fn set_parallel_mode(&mut self, worker_count: usize) {
+        if self.needs_tick() {
+            if let Some(data) = self.data_mut() {
+                data.init_workers(worker_count);
+            }
+        }
+    }
+    fn finish_worker(&mut self, slot: usize) {
+        if let Some(d) = self.data_mut() {
+            d.finish_worker(slot);
+        }
+    }
+    fn set_verify_mode(&mut self, on: bool) {
+        if let Some(d) = self.data_mut() {
+            d.verify_mode = on;
+        }
+    }
+    fn inc_reflink(&mut self, bytes: u64) {
+        if let Some(d) = self.data_mut() {
+            d.reflink_count += 1;
+            d.reflink_bytes = d.reflink_bytes.saturating_add(bytes);
+        }
+    }
+    fn needs_tick(&self) -> bool {
+        true
+    }
+    fn tick(&mut self) {}
+    fn abandon(&mut self) {}
 }
 
+pub(super) struct SilentProgress;
+impl ProgressRenderer for SilentProgress {
+    fn data_mut(&mut self) -> Option<&mut ProgressData> {
+        None
+    }
+    fn needs_tick(&self) -> bool {
+        false
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PlainTextProgress(Option<ProgressData>);
+
 impl ProgressRenderer for PlainTextProgress {
-    fn inc_current(&mut self, delta: u64) {
-        self.data.current_bytes += delta;
+    fn data_mut(&mut self) -> Option<&mut ProgressData> {
+        self.0.as_mut()
+    }
+
+    fn needs_tick(&self) -> bool {
+        false
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        println!("{}", self.data.done_summary_line());
+        self.abandon();
         Ok(())
     }
 
-    fn finish_err(&mut self, _msg: &str) -> io::Result<()> {
-        println!("{}", self.data.stopped_summary_line());
-        Ok(())
-    }
-
-    fn set_total_items(&mut self, total: usize) {
-        self.data.items_total = Some(total);
-    }
-
-    fn inc_items_processed(&mut self) {
-        self.data.items_processed += 1;
-    }
-
-    fn inc_skipped(&mut self, delta: u64) {
-        self.data.inc_skipped(delta);
-    }
-
-    fn set_verify_mode(&mut self, on: bool) {
-        self.data.verify_mode = on;
-    }
-
-    fn inc_reflink(&mut self) {
-        self.data.reflink_count += 1;
+    fn abandon(&mut self) {
+        if let Some(data) = self.0.take() {
+            crate::ui::operation::record_phase(&data);
+        }
     }
 }
 
@@ -100,7 +135,6 @@ pub(crate) enum RendererKind {
     Silent,
     Plain,
     Inline,
-    Tui,
 }
 
 pub(crate) fn color_disabled_by_env() -> bool {
@@ -110,7 +144,14 @@ pub(crate) fn color_disabled_by_env() -> bool {
 }
 
 pub(crate) fn terminal_controls_disabled_by_env() -> bool {
-    matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
+    #[cfg(windows)]
+    if !crossterm::ansi_support::supports_ansi() {
+        return true;
+    }
+    matches!(
+        std::env::var("TERM").as_deref(),
+        Ok("dumb" | "unknown" | "")
+    )
 }
 
 pub(crate) fn color_enabled_for_stdout() -> bool {
@@ -119,56 +160,49 @@ pub(crate) fn color_enabled_for_stdout() -> bool {
         && !terminal_controls_disabled_by_env()
 }
 
+pub(super) fn foreground() -> bool {
+    #[cfg(unix)]
+    {
+        let group = unsafe { libc::tcgetpgrp(libc::STDOUT_FILENO) };
+        group <= 0 || group == unsafe { libc::getpgrp() }
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+pub(super) fn dimensions() -> (u16, u16) {
+    terminal_size::terminal_size_of(std::io::stdout())
+        .map(|(width, height)| (width.0, height.0))
+        .unwrap_or_default()
+}
+
 fn select_renderer(
     mode: ProgressMode,
     silent: bool,
     json: bool,
-    is_terminal: bool,
-    no_color: bool,
-    controls_disabled: bool,
-    terminal_size: (u16, u16),
+    interactive: bool,
+    (width, height): (u16, u16),
 ) -> RendererKind {
     if json {
-        return RendererKind::Json;
-    }
-    if silent || mode == ProgressMode::Off {
-        return RendererKind::Silent;
-    }
-    if !is_terminal || controls_disabled {
-        return RendererKind::Plain;
-    }
-
-    let inline_fits = terminal_size.0 >= 40 && terminal_size.1 >= 4;
-    let tui_fits = terminal_size.0 >= 50 && terminal_size.1 >= 8;
-    match mode {
-        ProgressMode::Plain => RendererKind::Plain,
-        ProgressMode::Inline => {
-            if inline_fits {
-                RendererKind::Inline
-            } else {
-                RendererKind::Plain
-            }
-        }
-        ProgressMode::Tui if tui_fits && !no_color => RendererKind::Tui,
-        ProgressMode::Tui | ProgressMode::Auto if inline_fits => RendererKind::Inline,
-        ProgressMode::Tui | ProgressMode::Auto => RendererKind::Plain,
-        ProgressMode::Off => RendererKind::Silent,
+        RendererKind::Json
+    } else if silent || mode == ProgressMode::Off {
+        RendererKind::Silent
+    } else if mode == ProgressMode::Plain || !interactive || width < 26 || height < 3 {
+        RendererKind::Plain
+    } else {
+        RendererKind::Inline
     }
 }
 
 pub(crate) fn renderer_kind(mode: ProgressMode, silent: bool, json: bool) -> RendererKind {
-    let size = terminal_size::terminal_size()
-        .map(|(width, height)| (width.0, height.0))
-        .unwrap_or((80, 24));
-    select_renderer(
-        mode,
-        silent,
-        json,
-        std::io::stdout().is_terminal(),
-        color_disabled_by_env(),
-        terminal_controls_disabled_by_env(),
-        size,
-    )
+    let interactive = !json
+        && !silent
+        && !matches!(mode, ProgressMode::Plain | ProgressMode::Off)
+        && std::io::stdout().is_terminal()
+        && foreground()
+        && !terminal_controls_disabled_by_env();
+    let size = if interactive { dimensions() } else { (0, 0) };
+    select_renderer(mode, silent, json, interactive, size)
 }
 
 pub fn create_renderer(
@@ -176,17 +210,14 @@ pub fn create_renderer(
     mode: ProgressMode,
     silent: bool,
     json: bool,
-    log_file: Option<&PathBuf>,
 ) -> io::Result<Box<dyn ProgressRenderer>> {
     match renderer_kind(mode, silent, json) {
-        RendererKind::Json => match log_file {
-            Some(path) => Ok(Box::new(JsonProgress::with_log_file(total_bytes, path)?)),
-            None => Ok(Box::new(JsonProgress::new(total_bytes))),
-        },
+        RendererKind::Json => Ok(Box::new(JsonProgress::new(total_bytes))),
         RendererKind::Silent => Ok(Box::new(SilentProgress)),
-        RendererKind::Plain => Ok(Box::new(PlainTextProgress::new(total_bytes))),
-        RendererKind::Inline => Ok(Box::new(InlineProgress::new(total_bytes)?)),
-        RendererKind::Tui => Ok(Box::new(TuiProgress::new(total_bytes)?)),
+        RendererKind::Plain => Ok(Box::new(PlainTextProgress(Some(ProgressData::new(
+            total_bytes,
+        ))))),
+        RendererKind::Inline => Ok(Box::new(InlineProgress::new(total_bytes))),
     }
 }
 
@@ -198,100 +229,38 @@ mod tests {
     #[test]
     fn json_and_silent_have_stable_precedence() {
         assert_eq!(
-            select_renderer(ProgressMode::Off, true, true, false, true, true, (1, 1)),
+            select_renderer(ProgressMode::Off, true, true, false, (1, 1)),
             RendererKind::Json
         );
         assert_eq!(
-            select_renderer(
-                ProgressMode::Auto,
-                true,
-                false,
-                true,
-                false,
-                false,
-                (80, 24)
-            ),
+            select_renderer(ProgressMode::Auto, true, false, true, (80, 24)),
             RendererKind::Silent
         );
     }
 
     #[test]
-    fn auto_degrades_by_capability_without_losing_all_progress_for_no_color() {
+    fn live_modes_share_one_inline_renderer_and_safe_fallbacks() {
+        for mode in [ProgressMode::Auto, ProgressMode::Tui, ProgressMode::Inline] {
+            for (size, interactive, expected) in [
+                ((100, 24), true, RendererKind::Inline),
+                ((38, 6), true, RendererKind::Inline),
+                ((100, 24), false, RendererKind::Plain),
+                ((25, 2), true, RendererKind::Plain),
+                ((0, 0), true, RendererKind::Plain),
+            ] {
+                assert_eq!(
+                    select_renderer(mode, false, false, interactive, size),
+                    expected
+                );
+            }
+        }
         assert_eq!(
-            select_renderer(
-                ProgressMode::Auto,
-                false,
-                false,
-                true,
-                false,
-                false,
-                (80, 24)
-            ),
-            RendererKind::Inline
-        );
-        assert_eq!(
-            select_renderer(
-                ProgressMode::Auto,
-                false,
-                false,
-                true,
-                true,
-                false,
-                (80, 24)
-            ),
-            RendererKind::Inline
-        );
-        assert_eq!(
-            select_renderer(
-                ProgressMode::Auto,
-                false,
-                false,
-                false,
-                false,
-                false,
-                (80, 24)
-            ),
-            RendererKind::Plain
-        );
-    }
-
-    #[test]
-    fn explicit_modes_do_what_their_names_say() {
-        assert_eq!(
-            select_renderer(
-                ProgressMode::Plain,
-                false,
-                false,
-                true,
-                false,
-                false,
-                (80, 24)
-            ),
+            select_renderer(ProgressMode::Plain, false, false, true, (80, 24)),
             RendererKind::Plain
         );
         assert_eq!(
-            select_renderer(
-                ProgressMode::Inline,
-                false,
-                false,
-                true,
-                false,
-                false,
-                (80, 24)
-            ),
-            RendererKind::Inline
-        );
-        assert_eq!(
-            select_renderer(
-                ProgressMode::Tui,
-                false,
-                false,
-                true,
-                false,
-                false,
-                (80, 24)
-            ),
-            RendererKind::Tui
+            select_renderer(ProgressMode::Off, false, false, true, (80, 24)),
+            RendererKind::Silent
         );
     }
 }

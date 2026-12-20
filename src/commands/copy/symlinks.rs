@@ -177,7 +177,12 @@ fn create_symlink_replacing_sync(
     fail_commit: bool,
     create_destination_before_commit: bool,
 ) -> std::result::Result<(), BcmrError> {
-    let commit_policy = symlink_commit_policy(cfg!(windows), kind, replace_existing);
+    let observed = if replace_existing {
+        super::file_copy::DestinationObservation::capture_for_replacement(dst)?
+    } else {
+        None
+    };
+    let commit_policy = symlink_commit_policy(cfg!(windows), kind, observed.is_some());
     check_commit_policy_preflight(dst, commit_policy)?;
     let staging = create_symlink_staging(dst, target, kind, fail_create)?;
 
@@ -192,6 +197,12 @@ fn create_symlink_replacing_sync(
         competitor.sync_data()?;
     }
 
+    crate::core::interrupt::check()?;
+    if let Some(observed) = observed {
+        if !observed.matches_path(dst)? {
+            return Err(BcmrError::DestinationChanged(dst.to_owned()));
+        }
+    }
     staging.commit(dst, commit_policy, fail_commit)
 }
 
@@ -217,6 +228,7 @@ fn create_symlink_staging(
     builder
         .prefix(SYMLINK_STAGE_PREFIX)
         .suffix(SYMLINK_STAGE_SUFFIX);
+    let _creation = crate::core::cleanup::begin_staging()?;
     let staged = builder
         .make_in(destination_parent(dst), |stage_path| {
             if fail_create {
@@ -225,8 +237,18 @@ fn create_symlink_staging(
             create_platform_symlink(stage_path, target, kind)
         })
         .map_err(|error| map_symlink_creation_error(dst, error))?;
-    let (_, path) = staged.into_parts();
-    let guard = TempFileGuard::new(path.to_path_buf());
+    let (_, mut path) = staged.into_parts();
+    path.disable_cleanup(true);
+    let mut guard = TempFileGuard::try_new(path.to_path_buf())?;
+    if !path.is_symlink() || !guard.matches() {
+        guard.disarm();
+        return Err(BcmrError::DestinationChanged(path.to_path_buf()));
+    }
+    #[cfg(unix)]
+    if std::fs::read_link(&path)?.as_os_str() != target.as_os_str() {
+        guard.disarm();
+        return Err(BcmrError::DestinationChanged(path.to_path_buf()));
+    }
     Ok(SymlinkStaging {
         guard,
         path: Some(path),
@@ -292,8 +314,6 @@ fn map_symlink_creation_error(dst: &Path, error: std::io::Error) -> BcmrError {
 }
 
 struct SymlinkStaging {
-    // The registry guard is declared first so Windows directory-link cleanup
-    // runs before TempPath's file-only fallback.
     guard: TempFileGuard,
     path: Option<tempfile::TempPath>,
 }
@@ -308,6 +328,9 @@ impl SymlinkStaging {
         let path = self.path.take().ok_or_else(|| {
             BcmrError::InvalidInput("symlink staging path was already consumed".into())
         })?;
+        if !self.guard.matches() {
+            return Err(BcmrError::DestinationChanged(path.to_path_buf()));
+        }
         if fail_commit {
             return Err(injected_symlink_failure("commit"));
         }

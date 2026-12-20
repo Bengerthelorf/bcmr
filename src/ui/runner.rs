@@ -1,53 +1,77 @@
 use crate::ui::progress::{self, ProgressRenderer};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use parking_lot::Mutex;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::signal::ctrl_c;
 use tokio::time::Duration;
-
-#[derive(Default)]
-struct CancellationState {
-    requested: AtomicBool,
-    notify: tokio::sync::Notify,
-}
-
-/// A sticky UI cancellation request owned by the current operation.
-#[derive(Clone, Default)]
-pub struct ProgressCancellation {
-    inner: Arc<CancellationState>,
-}
-
-impl ProgressCancellation {
-    pub fn is_cancelled(&self) -> bool {
-        self.inner.requested.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn request(&self) {
-        self.inner.requested.store(true, Ordering::Release);
-        self.inner.notify.notify_waiters();
-    }
-
-    pub async fn cancelled(&self) {
-        loop {
-            let notified = self.inner.notify.notified();
-            tokio::pin!(notified);
-            // Register before reading the flag so a concurrent key press
-            // cannot be lost between the flag read and the await.
-            notified.as_mut().enable();
-            if self.is_cancelled() {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct ProgressHandle {
     inner: Arc<Mutex<Box<dyn ProgressRenderer>>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum FileProgress {
+    Silent,
+    Totals(ProgressHandle),
+    Tracked(Arc<ActiveWorker>),
+}
+
+pub(crate) struct ActiveWorker {
+    handle: ProgressHandle,
+    slot: usize,
+}
+
+impl Drop for ActiveWorker {
+    fn drop(&mut self) {
+        self.handle.finish_worker(self.slot);
+    }
+}
+
+impl FileProgress {
+    pub(crate) fn advance(&self, delta: u64, skipped: bool) {
+        match self {
+            Self::Silent => {}
+            Self::Totals(handle) if skipped => handle.inc_skipped(delta),
+            Self::Totals(handle) => handle.inc_current(delta),
+            Self::Tracked(worker) => worker.handle.advance_worker(worker.slot, delta, skipped),
+        }
+    }
+
+    pub(crate) fn verifying(&self) -> Option<VerificationGuard> {
+        let Self::Tracked(worker) = self else {
+            return None;
+        };
+        worker.handle.verifying_worker(worker.slot);
+        Some(VerificationGuard(worker.handle.clone(), Some(worker.slot)))
+    }
+}
+
+pub(crate) struct VerificationGuard(ProgressHandle, Option<usize>);
+
+impl Drop for VerificationGuard {
+    fn drop(&mut self) {
+        self.0.with(|renderer| {
+            if let Some(data) = renderer.data_mut() {
+                if let Some(slot) = self.1 {
+                    if let Some(worker) = data.workers.get_mut(slot) {
+                        worker.verifying = false;
+                    }
+                } else {
+                    data.verifying = data.verifying.saturating_sub(1);
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn worker_name(path: &std::path::Path) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    match path.parent().and_then(std::path::Path::file_name) {
+        Some(parent) => format!("{}/{file}", parent.to_string_lossy()),
+        None => file.into_owned(),
+    }
 }
 
 impl ProgressHandle {
@@ -55,6 +79,94 @@ impl ProgressHandle {
         Self {
             inner: Arc::new(Mutex::new(renderer)),
         }
+    }
+
+    pub fn silent() -> Self {
+        Self::new(Box::new(progress::SilentProgress))
+    }
+
+    pub(crate) fn file_progress(&self, path: &std::path::Path, size: u64) -> FileProgress {
+        self.with(|renderer| {
+            let track = renderer.needs_tick();
+            let Some(data) = renderer.data_mut() else {
+                return FileProgress::Silent;
+            };
+            if !track {
+                return FileProgress::Totals(self.clone());
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            data.set_file(&name, size, 0);
+            let slot = data.start_worker(&worker_name(path), size);
+            FileProgress::Tracked(Arc::new(ActiveWorker {
+                handle: self.clone(),
+                slot,
+            }))
+        })
+    }
+
+    pub fn start_worker(&self, slot: usize, path: &std::path::Path, size: u64) {
+        self.with(|renderer| {
+            if renderer.needs_tick() {
+                if let Some(data) = renderer.data_mut() {
+                    data.set_file(
+                        &path.file_name().unwrap_or_default().to_string_lossy(),
+                        size,
+                        0,
+                    );
+                    data.update_worker(slot, &worker_name(path), size, 0);
+                }
+            }
+        });
+    }
+
+    pub fn advance_worker(&self, slot: usize, delta: u64, skipped: bool) {
+        self.with(|renderer| {
+            if let Some(data) = renderer.data_mut() {
+                data.advance_worker(slot, delta, skipped);
+            }
+        });
+    }
+
+    pub fn verifying_download(&self, slot: usize, path: &std::path::Path, size: u64) {
+        self.with(|renderer| {
+            if renderer.needs_tick() {
+                if let Some(data) = renderer.data_mut() {
+                    data.verify_download(slot, &worker_name(path), size);
+                }
+            }
+        });
+    }
+
+    fn verifying_worker(&self, slot: usize) {
+        self.with(|renderer| {
+            if let Some(worker) = renderer
+                .data_mut()
+                .and_then(|data| data.workers.get_mut(slot))
+            {
+                worker.verifying = true;
+            }
+        });
+    }
+
+    pub(crate) fn verifying(&self) -> VerificationGuard {
+        self.with(|renderer| {
+            if let Some(data) = renderer.data_mut() {
+                data.verifying += 1;
+            }
+        });
+        VerificationGuard(self.clone(), None)
+    }
+
+    pub fn record_completed_file(&self, path: &std::path::Path, size: u64, published: bool) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.with(|renderer| {
+            if let Some(data) = renderer.data_mut() {
+                data.set_file(&name, size, size);
+            }
+            if published {
+                renderer.inc_items_processed();
+            }
+        });
     }
 
     pub fn inc_current(&self, n: u64) {
@@ -65,16 +177,22 @@ impl ProgressHandle {
         self.inner.lock().inc_skipped(n);
     }
 
-    pub fn inc_reflink(&self) {
-        self.inner.lock().inc_reflink();
+    pub fn inc_reflink(&self, bytes: u64) {
+        self.inner.lock().inc_reflink(bytes);
+    }
+
+    pub fn inc_renamed(&self, bytes: u64) {
+        self.with(|renderer| {
+            renderer.inc_current(bytes);
+            if let Some(data) = renderer.data_mut() {
+                data.renamed_bytes = data.renamed_bytes.saturating_add(bytes);
+                data.renames += 1;
+            }
+        });
     }
 
     pub fn set_current_file(&self, name: &str, size: u64) {
         self.inner.lock().set_current_file(name, size);
-    }
-
-    pub fn update_worker(&self, slot: usize, name: &str, size: u64, progress: u64) {
-        self.inner.lock().update_worker(slot, name, size, progress);
     }
 
     pub fn finish_worker(&self, slot: usize) {
@@ -83,6 +201,14 @@ impl ProgressHandle {
 
     pub fn set_total_items(&self, total: usize) {
         self.inner.lock().set_total_items(total);
+    }
+
+    pub fn includes_links(&self) {
+        self.with(|renderer| {
+            if let Some(data) = renderer.data_mut() {
+                data.files_only = false;
+            }
+        });
     }
 
     pub fn inc_items_processed(&self) {
@@ -135,12 +261,20 @@ impl ProgressHandle {
 
 pub struct ProgressRunner {
     handle: ProgressHandle,
-    ticker_handle: tokio::task::JoinHandle<()>,
+    ticker_handle: Option<tokio::task::JoinHandle<()>>,
     signal_handle: Option<tokio::task::JoinHandle<()>>,
-    cancellation: ProgressCancellation,
 }
 
 impl ProgressRunner {
+    pub fn waiting(label: &'static str) -> Option<Self> {
+        crate::ui::operation::live().then(|| {
+            Self::start(
+                Box::new(crate::ui::inline::InlineProgress::waiting(label)),
+                None,
+            )
+        })
+    }
+
     pub fn new(
         total_size: u64,
         mode: crate::cli::ProgressMode,
@@ -152,7 +286,7 @@ impl ProgressRunner {
     }
 
     /// Keep progress rendering while the caller owns asynchronous interrupt
-    /// handling and cleanup. Raw TUI Ctrl-C requests `cancellation_handle()`.
+    /// handling and cleanup.
     pub fn new_without_signal_handler(
         total_size: u64,
         mode: crate::cli::ProgressMode,
@@ -169,45 +303,46 @@ impl ProgressRunner {
         json: bool,
         on_interrupt: Option<fn()>,
     ) -> std::io::Result<Self> {
-        let log = crate::config::log_file();
-        let mut renderer = progress::create_renderer(total_size, mode, silent, json, log.as_ref())?;
-        let cancellation = ProgressCancellation::default();
-        renderer.set_cancellation(cancellation.clone());
+        let renderer = progress::create_renderer(total_size, mode, silent, json)?;
+        Ok(Self::start(renderer, on_interrupt))
+    }
+
+    fn start(renderer: Box<dyn ProgressRenderer>, on_interrupt: Option<fn()>) -> Self {
+        let needs_tick = renderer.needs_tick();
         let handle = ProgressHandle::new(renderer);
 
         let ticker = handle.clone();
-        let ticker_handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(100));
-            loop {
-                interval.tick().await;
-                ticker.tick();
-            }
+        let ticker_handle = needs_tick.then(|| {
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(100));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    ticker.tick();
+                }
+            })
         });
 
         let signal_handle = on_interrupt.map(|on_interrupt| {
             let signal = handle.clone();
-            let key_cancellation = cancellation.clone();
             tokio::spawn(async move {
-                tokio::select! {
-                    result = ctrl_c() => if result.is_err() { return; },
-                    () = key_cancellation.cancelled() => {},
+                crate::core::interrupt::cancelled().await;
+                if crate::core::interrupt::cleanup_in_progress() {
+                    return;
                 }
                 on_interrupt();
                 let _ = signal.finish_err("interrupted");
-                std::process::exit(130);
+                let error = anyhow::Error::from(crate::core::error::BcmrError::Cancelled);
+                let _ = crate::ui::operation::finish_operation(Some(&error));
+                std::process::exit(crate::core::interrupt::exit_code().into());
             })
         });
 
-        Ok(Self {
+        Self {
             handle,
             ticker_handle,
             signal_handle,
-            cancellation,
-        })
-    }
-
-    pub fn cancellation_handle(&self) -> ProgressCancellation {
-        self.cancellation.clone()
+        }
     }
 
     pub fn handle(&self) -> ProgressHandle {
@@ -224,18 +359,15 @@ impl ProgressRunner {
         move |n| h.inc_skipped(n)
     }
 
-    pub fn reflink_callback(&self) -> impl Fn() + Send + Sync + Clone + 'static {
-        let h = self.handle.clone();
-        move || h.inc_reflink()
-    }
-
     pub fn file_callback(&self) -> impl Fn(&str, u64) + Send + Sync + Clone + 'static {
         let h = self.handle.clone();
         move |name, size| h.set_current_file(name, size)
     }
 
     fn stop_tasks(&mut self) {
-        self.ticker_handle.abort();
+        if let Some(ticker) = self.ticker_handle.take() {
+            ticker.abort();
+        }
         if let Some(signal) = self.signal_handle.take() {
             signal.abort();
         }
@@ -247,10 +379,9 @@ impl ProgressRunner {
         Ok(())
     }
 
-    pub fn finish_err(mut self, msg: String) -> Result<()> {
-        self.stop_tasks();
-        let _ = self.handle.finish_err(&msg);
-        bail!("{}", msg);
+    pub fn finish_err(self, error: anyhow::Error) -> Result<()> {
+        self.finish_with_error(&error.to_string());
+        Err(error)
     }
 
     pub fn finish_with_error(mut self, msg: &str) {
@@ -270,33 +401,14 @@ impl Deref for ProgressRunner {
 impl Drop for ProgressRunner {
     fn drop(&mut self) {
         self.stop_tasks();
+        // Also account for an early ? return from a remote operation.
+        self.handle.with(|renderer| renderer.abandon());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn cancellation_wakes_existing_and_future_waiters() {
-        use futures::FutureExt;
-
-        let cancellation = ProgressCancellation::default();
-        let second = cancellation.clone();
-        let mut first_waiter = Box::pin(cancellation.cancelled());
-        let mut second_waiter = Box::pin(second.cancelled());
-        assert!(first_waiter.as_mut().now_or_never().is_none());
-        assert!(second_waiter.as_mut().now_or_never().is_none());
-
-        cancellation.request();
-        tokio::time::timeout(Duration::from_secs(1), first_waiter)
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), second_waiter)
-            .await
-            .unwrap();
-        assert_eq!(cancellation.cancelled().now_or_never(), Some(()));
-    }
 
     // A real SIGINT must run in a subprocess: the regression calls exit(130),
     // so testing it inside the parent test runner would kill unrelated tests.
@@ -329,7 +441,9 @@ mod tests {
                         None
                     }
                     "err" => {
-                        assert!(runner.finish_err("expected error".into()).is_err());
+                        assert!(runner
+                            .finish_err(anyhow::anyhow!("expected error"))
+                            .is_err());
                         None
                     }
                     "error" => {

@@ -65,7 +65,17 @@ fn write_list_entry(buf: &mut Vec<u8>, entry: &ListEntry) {
 }
 
 pub fn encode_message(msg: &Message) -> Vec<u8> {
-    let mut payload = Vec::new();
+    // Reserve the outer length in the same allocation as the payload.
+    // In particular, a multi-MiB data block need not be copied a second time.
+    let capacity = match msg {
+        Message::Data { payload } => payload.len() + 9,
+        Message::DataCompressed { payload, .. } => payload.len() + 14,
+        Message::HaveBlocks { hashes, .. } => hashes.len() * 32 + 13,
+        Message::DirectChannelReady { addr, .. } => addr.len() + 41,
+        _ => 64,
+    };
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(&[0; 4]);
 
     match msg {
         Message::Hello { version, caps } => {
@@ -227,10 +237,9 @@ pub fn encode_message(msg: &Message) -> Vec<u8> {
         }
     }
 
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    write_u32_le(&mut frame, payload.len() as u32);
-    frame.extend_from_slice(&payload);
-    frame
+    let len = (payload.len() - 4) as u32;
+    payload[..4].copy_from_slice(&len.to_le_bytes());
+    payload
 }
 
 struct Cursor<'a> {
@@ -252,57 +261,64 @@ impl<'a> Cursor<'a> {
         Some(v)
     }
 
+    fn read_bool(&mut self) -> Option<bool> {
+        match self.read_u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let bytes = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(bytes)
+    }
+
     fn read_u32_le(&mut self) -> Option<u32> {
-        let bytes = self.data.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
+        let bytes = self.take(4)?;
         Some(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
     fn read_u64_le(&mut self) -> Option<u64> {
-        let bytes = self.data.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
+        let bytes = self.take(8)?;
         Some(u64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
     fn read_i64_le(&mut self) -> Option<i64> {
-        let bytes = self.data.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
+        let bytes = self.take(8)?;
         Some(i64::from_le_bytes(bytes.try_into().unwrap()))
     }
 
     fn read_string(&mut self) -> Option<String> {
         let len = self.read_u32_le()? as usize;
-        let bytes = self.data.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let bytes = self.take(len)?;
         String::from_utf8(bytes.to_vec()).ok()
     }
 
     fn read_bytes(&mut self) -> Option<Vec<u8>> {
         let len = self.read_u32_le()? as usize;
-        let bytes = self.data.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let bytes = self.take(len)?;
         Some(bytes.to_vec())
     }
 
     fn read_content_block(&mut self) -> Option<Vec<u8>> {
         let len = self.read_u32_le()? as usize;
         validate_content_block_size(len).ok()?;
-        let bytes = self.data.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let bytes = self.take(len)?;
         Some(bytes.to_vec())
     }
 
     fn read_fixed<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let slice = self.data.get(self.pos..self.pos + N)?;
-        self.pos += N;
+        let slice = self.take(N)?;
         let mut out = [0u8; N];
         out.copy_from_slice(slice);
         Some(out)
     }
 
     fn read_opt_string(&mut self) -> Option<Option<String>> {
-        let present = self.read_u8()?;
-        if present == 1 {
+        if self.read_bool()? {
             Some(Some(self.read_string()?))
         } else {
             Some(None)
@@ -310,8 +326,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_opt_u64(&mut self) -> Option<Option<u64>> {
-        let present = self.read_u8()?;
-        if present == 1 {
+        if self.read_bool()? {
             Some(Some(self.read_u64_le()?))
         } else {
             Some(None)
@@ -322,7 +337,7 @@ impl<'a> Cursor<'a> {
         let path = self.read_string()?;
         let size = self.read_u64_le()?;
         let mtime = self.read_i64_le()?;
-        let is_dir = self.read_u8()? != 0;
+        let is_dir = self.read_bool()?;
         Some(ListEntry {
             path,
             size,
@@ -340,7 +355,7 @@ pub fn decode_message(data: &[u8]) -> Option<Message> {
     let mut c = Cursor::new(data);
     let payload_len = c.read_u32_le()? as usize;
     let payload_end = c.pos.checked_add(payload_len)?;
-    if payload_end != data.len() {
+    if payload_len > super::MAX_FRAME_SIZE || payload_end != data.len() {
         return None;
     }
     let payload = data.get(c.pos..payload_end)?;
@@ -372,7 +387,7 @@ pub fn decode_message(data: &[u8]) -> Option<Message> {
             path: p.read_string()?,
             size: p.read_u64_le()?,
             offset: p.read_u64_le()?,
-            overwrite: p.read_u8()? != 0,
+            overwrite: p.read_bool()?,
         },
         TYPE_MKDIR => Message::Mkdir {
             path: p.read_string()?,
@@ -407,16 +422,12 @@ pub fn decode_message(data: &[u8]) -> Option<Message> {
         TYPE_HAVE_BLOCKS => {
             let block_size = p.read_u32_le()?;
             let count = p.read_u32_le()? as usize;
-            if count > MAX_DECODE_COUNT {
+            if count > MAX_DECODE_COUNT || payload.len() - p.pos != count.checked_mul(32)? {
                 return None;
             }
             let mut hashes = Vec::with_capacity(count);
             for _ in 0..count {
-                let mut h = [0u8; 32];
-                for byte in &mut h {
-                    *byte = p.read_u8()?;
-                }
-                hashes.push(h);
+                hashes.push(p.read_fixed::<32>()?);
             }
             Message::HaveBlocks { block_size, hashes }
         }
@@ -426,14 +437,15 @@ pub fn decode_message(data: &[u8]) -> Option<Message> {
         TYPE_STAT_RESPONSE => Message::StatResponse {
             size: p.read_u64_le()?,
             mtime: p.read_i64_le()?,
-            is_dir: p.read_u8()? != 0,
+            is_dir: p.read_bool()?,
         },
         TYPE_HASH_RESPONSE => Message::HashResponse {
             hash: p.read_string()?,
         },
         TYPE_LIST_RESPONSE => {
             let count = p.read_u32_le()? as usize;
-            if count > MAX_DECODE_COUNT {
+            // Minimum entry: string length, size, mtime and directory flag.
+            if count > MAX_DECODE_COUNT || count > (payload.len() - p.pos) / 21 {
                 return None;
             }
             let mut entries = Vec::with_capacity(count);
@@ -489,6 +501,19 @@ mod tests {
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(&payload);
         frame
+    }
+
+    #[test]
+    fn rejects_noncanonical_overwrite_and_optional_tags() {
+        let mut put = encode_message(&Message::Put {
+            path: "a".into(),
+            size: 0,
+            offset: 0,
+            overwrite: false,
+        });
+        *put.last_mut().unwrap() = 2;
+        assert!(decode_message(&put).is_none());
+        assert!(decode_message(&frame_with_payload(vec![TYPE_OK, 2])).is_none());
     }
 
     #[test]

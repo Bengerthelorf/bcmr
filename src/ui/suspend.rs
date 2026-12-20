@@ -1,83 +1,51 @@
 #[cfg(unix)]
-use signal_hook::consts::signal::{SIGCONT, SIGTSTP};
-#[cfg(unix)]
-use signal_hook::iterator::Signals;
-use std::io;
-use std::sync::atomic::AtomicBool;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use signal_hook::{
+    consts::signal::{SIGCONT, SIGTSTP},
+    iterator::Signals,
+};
 #[cfg(unix)]
 use std::thread;
 
 #[cfg(unix)]
-pub fn suspend_now(suspended: &AtomicBool) {
-    use crossterm::cursor::Show;
-    use crossterm::execute;
-    use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
+pub(super) struct SuspendHandler {
+    handle: signal_hook::iterator::Handle,
+    worker: Option<thread::JoinHandle<()>>,
+}
 
-    let _ = execute!(std::io::stdout(), Show, LeaveAlternateScreen);
-    let _ = disable_raw_mode();
-    suspended.store(true, Ordering::SeqCst);
-
-    unsafe {
-        libc::raise(libc::SIGSTOP);
+#[cfg(unix)]
+impl Drop for SuspendHandler {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
-#[cfg(not(unix))]
-pub fn suspend_now(_suspended: &AtomicBool) {}
-
-pub fn install_suspend_handler() -> io::Result<Arc<AtomicBool>> {
-    let suspended = Arc::new(AtomicBool::new(false));
-
-    #[cfg(unix)]
-    {
-        let suspended_clone = Arc::clone(&suspended);
-        let mut signals = Signals::new([SIGTSTP, SIGCONT]).map_err(io::Error::other)?;
-
-        thread::spawn(move || {
-            use crossterm::cursor::{Hide, MoveTo, Show};
-            use crossterm::execute;
-            use crossterm::terminal::{
-                disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
-                LeaveAlternateScreen,
-            };
-
-            for sig in signals.forever() {
-                match sig {
-                    SIGTSTP => {
-                        let _ = execute!(std::io::stdout(), Show, LeaveAlternateScreen);
-                        let _ = disable_raw_mode();
-                        suspended_clone.store(true, Ordering::SeqCst);
-
-                        unsafe {
-                            libc::raise(libc::SIGSTOP);
+#[cfg(unix)]
+impl SuspendHandler {
+    pub(super) fn install(mut pause: impl FnMut(bool) + Send + 'static) -> std::io::Result<Self> {
+        let mut signals = Signals::new([SIGTSTP, SIGCONT])?;
+        let handle = signals.handle();
+        let worker = thread::Builder::new()
+            .name("bcmr-inline-suspend".into())
+            .spawn(move || {
+                for signal in signals.forever() {
+                    match signal {
+                        SIGTSTP => {
+                            pause(true);
+                            unsafe {
+                                libc::raise(libc::SIGSTOP);
+                            }
                         }
+                        SIGCONT => pause(false),
+                        _ => {}
                     }
-                    SIGCONT => {
-                        let in_foreground = unsafe {
-                            let fg = libc::tcgetpgrp(libc::STDIN_FILENO);
-                            fg >= 0 && fg == libc::getpgrp()
-                        };
-
-                        if in_foreground {
-                            let _ = enable_raw_mode();
-                            let _ = execute!(
-                                std::io::stdout(),
-                                EnterAlternateScreen,
-                                Clear(ClearType::All),
-                                MoveTo(0, 0),
-                                Hide
-                            );
-                            suspended_clone.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    _ => {}
                 }
-            }
-        });
+            })?;
+        Ok(Self {
+            handle,
+            worker: Some(worker),
+        })
     }
-
-    Ok(suspended)
 }

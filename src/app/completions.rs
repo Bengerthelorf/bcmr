@@ -1,17 +1,4 @@
 use crate::cli;
-use crate::core::error::BcmrError;
-use anyhow::Result;
-
-pub(crate) fn validate_mode(mode: &str, name: &str) -> Result<()> {
-    match mode.to_lowercase().as_str() {
-        "force" | "disable" | "never" | "auto" => Ok(()),
-        other => Err(BcmrError::InvalidInput(format!(
-            "Invalid {} mode '{}'. Supported modes: force, disable, never, auto.",
-            name, other
-        ))
-        .into()),
-    }
-}
 
 pub(crate) const POWERSHELL_REMOTE_INJECT: &str = r#"    $tokens = @($commandAst.CommandElements | ForEach-Object {
         if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $_.Value } else { $_.Extent.Text }

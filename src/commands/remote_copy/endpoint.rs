@@ -2,6 +2,7 @@
 use crate::core::atomic_file::AtomicFile;
 use crate::core::error::BcmrError;
 use crate::core::file_metadata::PortableFileMetadata;
+use crate::core::io::{confirm_upload_source, open_regular_source, FileFingerprint};
 use crate::core::remote::{self, backend, sftp_ops, sftp_stage::SftpStage, RemotePath};
 use crate::core::sftp::{flags, Attrs, Handle, SftpClient};
 use std::path::{Path, PathBuf};
@@ -179,13 +180,11 @@ impl Endpoint {
                 if remote.path.ends_with('/') || remote.path == "." {
                     return Ok(true);
                 }
-                if self.kind().await? == Some(Kind::Directory) {
-                    return Ok(true);
+                match self.kind().await? {
+                    Some(Kind::Directory) => Ok(true),
+                    Some(Kind::Link) => remote::remote_directory_probe(remote).await,
+                    _ => Ok(false),
                 }
-                if self.kind().await? == Some(Kind::Link) {
-                    return Ok(remote::remote_path_is_directory(remote).await);
-                }
-                Ok(false)
             }
         }
     }
@@ -252,6 +251,42 @@ impl Endpoint {
     }
 
     pub(super) async fn hash(&self, limit: Option<u64>) -> Result<String> {
+        if let Self::Sftp(remote) = self {
+            return sftp_ops::hash(remote, limit).await;
+        }
+        let (count, hash) = self.stream_hash(limit).await?;
+        if limit.is_some_and(|limit| count != limit) {
+            return Err(backend::invalid(
+                "file shortened during prefix verification",
+            ));
+        }
+        Ok(hash)
+    }
+
+    pub(super) async fn confirm_source(
+        &self,
+        snapshot: Option<&FileFingerprint>,
+        size: u64,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        if let Some(expected) = expected {
+            let (count, hash) = self.stream_hash(Some(size.saturating_add(1))).await?;
+            if count != size || hash != expected {
+                return Err(BcmrError::SourceChanged(self.display().into()));
+            }
+        }
+        if let (Self::Local(path), Some(snapshot)) = (self, snapshot) {
+            confirm_upload_source(path, snapshot).await?;
+        }
+        Ok(())
+    }
+
+    async fn stream_hash(&self, limit: Option<u64>) -> Result<(u64, String)> {
+        let window = if matches!(self, Self::Sftp(_)) {
+            crate::core::sftp::payload_window()?
+        } else {
+            64 * 1024
+        };
         let mut reader = Reader::open(self, 0, limit).await?;
         let result = async {
             let mut hasher = blake3::Hasher::new();
@@ -260,7 +295,7 @@ impl Endpoint {
                 let max = limit
                     .unwrap_or(u64::MAX)
                     .saturating_sub(count)
-                    .min(64 * 1024) as usize;
+                    .min(window as u64) as usize;
                 if max == 0 {
                     break;
                 }
@@ -271,12 +306,7 @@ impl Endpoint {
                 count += data.len() as u64;
                 hasher.update(&data);
             }
-            if limit.is_some_and(|limit| count != limit) {
-                return Err(backend::invalid(
-                    "file shortened during prefix verification",
-                ));
-            }
-            Ok(hasher.finalize().to_hex().to_string())
+            Ok((count, hasher.finalize().to_hex().to_string()))
         }
         .await;
         reader.finish().await?;
@@ -298,7 +328,7 @@ async fn diagnostic(mut pipe: tokio::process::ChildStderr) -> String {
 }
 
 pub(super) enum Reader {
-    Local(tokio::fs::File),
+    Local(tokio::fs::File, FileFingerprint),
     Sftp {
         session: Session,
         handle: Handle,
@@ -315,9 +345,14 @@ impl Reader {
     pub(super) async fn open(source: &Endpoint, offset: u64, limit: Option<u64>) -> Result<Self> {
         match source {
             Endpoint::Local(path) => {
-                let mut file = tokio::fs::File::open(path).await?;
-                file.seek(std::io::SeekFrom::Start(offset)).await?;
-                Ok(Self::Local(file))
+                let source = path.clone();
+                let (file, metadata) =
+                    tokio::task::spawn_blocking(move || open_regular_source(&source)).await??;
+                let mut file = tokio::fs::File::from_std(file);
+                if offset > 0 {
+                    file.seek(std::io::SeekFrom::Start(offset)).await?;
+                }
+                Ok(Self::Local(file, FileFingerprint::from_metadata(&metadata)))
             }
             Endpoint::Sftp(remote) => {
                 let session = backend::session(&remote.ssh_target()).await?;
@@ -339,19 +374,16 @@ impl Reader {
                     format!("./{}", remote.path)
                 };
                 let path = path.replace('\'', "'\\''");
-                let command = if offset == 0 {
-                    format!("cat '{path}'")
-                } else {
-                    format!(
+                let command = match (offset, limit) {
+                    (0, Some(length)) => format!("head -c {length} '{path}'"),
+                    (0, None) => format!("cat '{path}'"),
+                    (_, None) => format!(
                         "tail -c +{} '{path}'",
                         offset
                             .checked_add(1)
                             .ok_or_else(|| backend::invalid("offset overflow"))?
-                    )
-                };
-                let command = match limit {
-                    Some(limit) => format!("{command} | head -c {limit}"),
-                    None => command,
+                    ),
+                    (_, Some(_)) => return Err(backend::invalid("unexpected bounded SSH seek")),
                 };
                 let mut child = remote::ssh_command(&remote.ssh_target())
                     .arg(command)
@@ -380,16 +412,16 @@ impl Reader {
     }
 
     pub(super) async fn read(&mut self, max: usize) -> Result<Vec<u8>> {
-        let max = max.clamp(1, 64 * 1024);
+        let max = max.clamp(1, crate::core::sftp::MAX_WINDOW_LEN);
         match self {
-            Self::Local(file) => {
+            Self::Local(file, _) => {
                 let mut data = vec![0; max];
                 let n = file.read(&mut data).await?;
                 data.truncate(n);
                 Ok(data)
             }
             Self::Ssh { stdout, .. } => {
-                let mut data = vec![0; max];
+                let mut data = vec![0; max.min(64 * 1024)];
                 let n = stdout.read(&mut data).await?;
                 data.truncate(n);
                 Ok(data)
@@ -399,7 +431,11 @@ impl Reader {
                 handle,
                 offset,
             } => {
-                let data = session.lock().await.read(handle, *offset, max).await?;
+                let data = session
+                    .lock()
+                    .await
+                    .read_window(handle, *offset, max)
+                    .await?;
                 *offset = offset
                     .checked_add(data.len() as u64)
                     .ok_or_else(|| backend::invalid("SFTP read offset overflow"))?;
@@ -408,12 +444,12 @@ impl Reader {
         }
     }
 
-    pub(super) async fn finish(self) -> Result<()> {
+    pub(super) async fn finish(self) -> Result<Option<FileFingerprint>> {
         match self {
-            Self::Local(_) => Ok(()),
+            Self::Local(_, snapshot) => return Ok(Some(snapshot)),
             Self::Sftp {
                 session, handle, ..
-            } => session.lock().await.close(&handle).await,
+            } => session.lock().await.close(&handle).await?,
             Self::Ssh {
                 mut child,
                 stdout,
@@ -422,13 +458,12 @@ impl Reader {
                 drop(stdout);
                 let status = child.wait().await?;
                 let message = stderr.await.unwrap_or_default();
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(backend::invalid(format!("SSH reader failed: {message}")))
+                if !status.success() {
+                    return Err(backend::invalid(format!("SSH reader failed: {message}")));
                 }
             }
         }
+        Ok(None)
     }
 }
 
@@ -554,7 +589,7 @@ impl Writer {
                 session
                     .lock()
                     .await
-                    .write(
+                    .write_window(
                         handle
                             .as_ref()
                             .ok_or_else(|| backend::invalid("closed SFTP output"))?,
@@ -585,8 +620,17 @@ impl Writer {
 
     pub(super) async fn staged_hash(&self) -> Result<String> {
         match self {
-            Self::Sftp { transaction, .. } => transaction.payload_hash().await,
-            _ => self.staging().hash(None).await,
+            Self::Local { transaction, .. } => {
+                let file = transaction.try_clone_file()?;
+                Ok(tokio::task::spawn_blocking(move || {
+                    crate::core::checksum::calculate_hash_file(file)
+                })
+                .await??)
+            }
+            Self::Sftp { .. } => Err(backend::invalid(
+                "SFTP verification requires guarded publication",
+            )),
+            Self::Ssh { .. } => self.staging().hash(None).await,
         }
     }
 
@@ -635,6 +679,7 @@ impl Writer {
         mut self,
         metadata: Option<PortableFileMetadata>,
         sync: bool,
+        delivered_hash: &str,
     ) -> Result<()> {
         match self {
             Self::Local { transaction, file } => {
@@ -648,7 +693,11 @@ impl Writer {
             Self::Sftp {
                 ref transaction, ..
             } => {
-                let result = transaction.commit(metadata).await;
+                let result = transaction
+                    .commit(metadata, Some(delivered_hash), || {
+                        crate::core::interrupt::check().is_err()
+                    })
+                    .await;
                 let cleanup = transaction.cleanup().await;
                 match (result, cleanup) {
                     (Err(error), Err(cleanup)) => Err(backend::invalid(format!(

@@ -64,6 +64,22 @@ class AppOptionsUxTests(unittest.TestCase):
                                     source, "fixture:copied"))
         self.assertEqual((self.home / "copied").read_text(), "host default bytes")
 
+    def test_host_defaults_cannot_capture_sources_or_profile_values(self):
+        self.configure('[host.fixture]\ndefault_args = ["--exclude"]\n')
+        source = self.put(self.local, "source", "preserve")
+        result = self.run_cli("--json", "move", "pattern", source, "fixture:out")
+        self.assertEqual(result.returncode, 64, result)
+        self.assertIn("host default_args", json.loads(result.stdout)["error"])
+        self.assertEqual(source.read_text(), "preserve")
+        self.assertFalse((self.home / "out").exists())
+
+    def test_check_verify_alias_overrides_checksum_profile(self):
+        self.configure('[profile.work]\ndefault_args = ["--checksum"]\n')
+        source = self.put(self.local, "source", "same content")
+        result = self.run_cli("--json", "--profile=work", "check", "--verify", source, source)
+        self.assert_ok(result)
+        self.assertEqual(json.loads(result.stdout)["summary"]["hashed_files"], 1)
+
     def test_non_path_option_value_does_not_select_a_host_profile(self):
         self.configure('[host.fixture]\ndefault_args = ["-P", "2"]\n')
         source = self.put(self.local, "source", "local move bytes")
@@ -171,10 +187,59 @@ class AppOptionsUxTests(unittest.TestCase):
                 result = self.run_cli("--json", "remove", flags, f"fixture:{source.name}")
                 self.assert_ok(result)
                 self.assert_json_success(result)
+                final = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual(final["remote_operands"], 1)
+                self.assertFalse(final["bytes_complete"])
+                self.assertEqual(final["bytes_transferred"], 0)
                 if flags == "-nf":
+                    self.assertEqual(final["items_planned"], 1)
                     self.assertEqual(source.read_text(), "remote source bytes")
                 else:
+                    self.assertEqual(final["items_total"], 1)
+                    self.assertEqual(final["items_done"], 1)
+                    self.assertEqual(final["backend"], "ssh")
                     self.assertFalse(source.exists())
+
+    def test_verbose_json_copy_keeps_both_channels_machine_safe(self):
+        local = self.put(self.local, "payload", "data")
+        result = self.run_cli("--json", "copy", "-v", local, self.dest)
+        self.assert_ok(result)
+        self.assertEqual(result.stderr, "")
+        self.assert_json_success(result)
+
+    def test_json_mixed_removal_counts_local_entries_and_remote_operands(self):
+        local = self.put(self.local, "local", "local")
+        remote = self.put(self.home, "remote", "remote")
+        result = self.run_cli("--json", "remove", "-y", local, "fixture:remote")
+        self.assert_ok(result)
+        final = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(final["backend"], "mixed")
+        self.assertEqual(final["items_total"], 2)
+        self.assertEqual(final["items_done"], 2)
+        self.assertEqual(final["bytes_done"], len("local"))
+        self.assertEqual(final["bytes_transferred"], 0)
+        self.assertFalse(final["bytes_complete"])
+        self.assertFalse(local.exists())
+        self.assertFalse(remote.exists())
+
+    def test_remote_home_shorthand_is_not_a_destructive_operand(self):
+        keep = self.put(self.home, "keep", "preserve")
+        for operand in ["fixture:~", "fixture:~//", "fixture:~another/", "fixture:~/."]:
+            with self.subTest(operand=operand):
+                result = self.run_cli("remove", "-rf", "fixture:keep", operand)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(keep.read_text(), "preserve")
+
+    def test_json_filename_has_no_unicode_line_breaks_or_directional_controls(self):
+        unusual = "实验\u0085name\u2028a\u2029b\u202e.log"
+        local = self.put(self.local, unusual, "preserve")
+        result = self.run_cli("--json", "remove", "-n", local)
+        self.assert_ok(result)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(events[0]["path"], str(local))
+        self.assertNotIn("\u202e", result.stdout)
+        self.assertEqual(events[-1]["status"], "success")
+        self.assertTrue(local.exists())
 
     def test_json_remote_force_dry_run_upload_and_download(self):
         local = self.put(self.local, "source", "local source bytes")

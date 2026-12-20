@@ -14,7 +14,7 @@ pub(crate) enum Target {
     Local(PathBuf),
     Remote(RemotePath),
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Content {
     File(String),
     Link(Vec<u8>),
@@ -40,17 +40,9 @@ pub(crate) fn remember_local(
     Ok(())
 }
 
-pub(crate) fn has_local(source: &std::path::Path) -> bool {
-    std::path::absolute(source).ok().is_some_and(|path| {
-        LOCAL_DELIVERIES
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(&path)
-    })
-}
-
-pub(crate) async fn validate_local(source: &std::path::Path) -> Result<(), BcmrError> {
+/// Validate remote deliveries while the source name is absent. The caller
+/// still has to compare the quarantined file with the bytes we delivered.
+pub(crate) async fn validate_local(source: &std::path::Path) -> Result<Option<Content>, BcmrError> {
     let records = LOCAL_DELIVERIES
         .get_or_init(Default::default)
         .lock()
@@ -58,7 +50,16 @@ pub(crate) async fn validate_local(source: &std::path::Path) -> Result<(), BcmrE
         .get(&std::path::absolute(source)?)
         .cloned()
         .unwrap_or_default();
+    let mut delivered = None;
     for (target, expected, preserve_atime) in records {
+        if delivered
+            .as_ref()
+            .is_some_and(|previous| *previous != expected)
+        {
+            return Err(backend::invalid(
+                "move destinations received different content; source cleanup refused",
+            ));
+        }
         crate::core::interrupt::check()?;
         let valid = match target {
             Target::Local(path) => local_content(&path, &expected, preserve_atime).await?,
@@ -67,8 +68,9 @@ pub(crate) async fn validate_local(source: &std::path::Path) -> Result<(), BcmrE
         if !valid {
             return Err(backend::invalid("published move destination changed or aliases the quarantined local source; source cleanup refused"));
         }
+        delivered = Some(expected);
     }
-    Ok(())
+    Ok(delivered)
 }
 
 pub(crate) fn remember(
@@ -110,15 +112,105 @@ pub(crate) fn open_local_witness(
 ) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(windows)]
-    if preserve_atime {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES};
-        options.access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A substituted link or FIFO cannot redirect or stall validation.
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if preserve_atime {
+            match options.custom_flags(flags | libc::O_NOATIME).open(path) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::InvalidInput
+                    ) => {}
+                result => return result,
+            }
+        }
+        options.custom_flags(flags);
     }
-    #[cfg(not(windows))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES,
+        };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if preserve_atime {
+            options.access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+        }
+    }
     let _ = preserve_atime;
     options.open(path)
+}
+
+/// Hash at most the recorded size plus one byte. Hold the same descriptor
+/// throughout, including when restoring access time after a preserved move.
+pub(crate) fn local_file_hash(
+    path: &std::path::Path,
+    preserve_atime: bool,
+    sync: bool,
+) -> Result<String, BcmrError> {
+    use std::io::Read;
+    crate::core::interrupt::check()?;
+    let mut file = open_local_witness(path, preserve_atime)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(BcmrError::DestinationChanged(path.to_owned()));
+    }
+    let result = (|| {
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut remaining = before.len();
+        loop {
+            crate::core::interrupt::check()?;
+            let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+            let count = file.read(&mut buffer[..limit])?;
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or_else(|| BcmrError::DestinationChanged(path.to_owned()))?;
+            hasher.update(&buffer[..count]);
+        }
+        let after = file.metadata()?;
+        if remaining != 0
+            || before.len() != after.len()
+            || before.modified().ok() != after.modified().ok()
+        {
+            return Err(BcmrError::DestinationChanged(path.to_owned()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+                return Err(BcmrError::DestinationChanged(path.to_owned()));
+            }
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    })();
+    if preserve_atime {
+        let original = filetime::FileTime::from_last_access_time(&before);
+        if filetime::FileTime::from_last_access_time(&file.metadata()?) != original {
+            filetime::set_file_handle_times(&file, Some(original), None)?;
+            if sync {
+                file.sync_all()?;
+            }
+        }
+    }
+    result
+}
+
+pub(crate) async fn local_delivery_hash(
+    path: &std::path::Path,
+    preserve_atime: bool,
+) -> Result<String, BcmrError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || local_file_hash(&path, preserve_atime, false)).await?
 }
 
 async fn local_content(
@@ -134,36 +226,7 @@ async fn local_content(
             .as_encoded_bytes()
             == expected),
         Content::File(expected) if metadata.is_file() => {
-            let path_for_open = path.to_owned();
-            let opened_file = tokio::task::spawn_blocking(move || {
-                open_local_witness(&path_for_open, preserve_atime)
-            })
-            .await??;
-            let mut file = tokio::fs::File::from_std(opened_file);
-            let opened = if preserve_atime {
-                Some(file.metadata().await?)
-            } else {
-                None
-            };
-            let mut hasher = blake3::Hasher::new();
-            let mut buffer = vec![0u8; 64 * 1024];
-            loop {
-                crate::core::interrupt::check()?;
-                let n = file.read(&mut buffer).await?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..n]);
-            }
-            if let Some(opened) = opened {
-                let file = file.into_std().await;
-                filetime::set_file_handle_times(
-                    &file,
-                    Some(filetime::FileTime::from_last_access_time(&opened)),
-                    None,
-                )?;
-            }
-            Ok(hasher.finalize().to_hex().as_str() == expected)
+            Ok(local_delivery_hash(path, preserve_atime).await? == *expected)
         }
         _ => Ok(false),
     }
@@ -262,17 +325,23 @@ case "$path" in /*) ;; *) path=./$path ;; esac
 [ ! -L "$path" ] && [ -f "$path" ] || exit 1
 exec 3< "$path" || exit 1
 if [ "$preserve_atime" != 1 ]; then exec cat <&3; fi
+# Minimal Linux installations can have procfs without /dev/fd. Never
+# switch back to the public path when restoring the open file's atime.
+descriptor=/dev/fd/3
+if [ ! -e "$descriptor" ] && [ -f /proc/self/fd/3 ]; then
+    descriptor=/proc/self/fd/3
+fi
 reference=$(mktemp "${TMPDIR:-/tmp}/bcmr.move-atime.XXXXXXXXXX") || exit 1
 recorded=0
 finish() {
     rc=$?
     trap - EXIT HUP INT TERM
-    if [ "$recorded" = 1 ]; then touch -a -r "$reference" /dev/fd/3 || rc=1; fi
+    if [ "$recorded" = 1 ]; then touch -a -r "$reference" "$descriptor" || rc=1; fi
     rm -f "$reference" || rc=1
     exit "$rc"
 }
 trap finish EXIT HUP INT TERM
-touch -a -r /dev/fd/3 "$reference" || exit 1
+touch -a -r "$descriptor" "$reference" || exit 1
 recorded=1
 cat <&3
 "#;

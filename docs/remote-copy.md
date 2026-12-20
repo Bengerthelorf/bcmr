@@ -57,10 +57,20 @@ The client starts `bcmr serve --root /` for SSH transfers to POSIX hosts and
 resolves relative protocol paths against the remote home directory. Update the
 computer running `bcmr copy` / `bcp` to receive this behavior; updating only the
 remote executable does not change an older client's launch command. Standalone
-`bcmr serve` (including `--listen`) still defaults to the home directory, and an
-explicit `serve --root DIR` still rejects paths and symlinks outside `DIR`.
-`--root` is a per-process serve option, not an installation setting or elevated
-permission. Filesystem permissions continue to apply.
+`bcmr serve` over stdin/stdout defaults to the home directory. The per-process
+`--root DIR` option restricts paths and symlinks to `DIR`. Filesystem permissions
+continue to apply.
+
+### Local test listener
+
+The hidden `bcmr serve --listen` interface has **no peer authentication**.
+It accepts loopback addresses only and requires an existing, dedicated
+`--root` directory. Filesystem roots, the home directory and its ancestors
+are rejected. Any local process that can reach this socket can read or write
+in that directory. Use disposable test data on a trusted machine. Never expose
+or forward the socket. The previous `BCMR_UNSAFE_LAN_LISTEN` override is
+disabled. For remote transfers use SSH, which can negotiate authenticated
+direct TCP without opening this test listener.
 
 ## Parallel Transfers
 
@@ -77,19 +87,26 @@ bcmr copy -r -P 8 ./large_dataset/ user@host:/data/
 bcmr copy -P 3 user@host:/data/a.bin user@host:/data/b.bin ./local/
 ```
 
-Default parallel count is configured in `[scp] parallel_transfers`
-(default: 4). Serve-mode directory batches use at most that many
-independent SSH sessions. A single upload opens one session even
-when `-P` is larger, because the production upload path deliberately
-does not stripe one visible file across connections.
+`-P` and `[scp] parallel_transfers` set a limit of 1–128 (default 4).
+Ordinary serve pools reuse connections across files. Single-file uploads use
+one data session. A direct download of at least 64 MiB can split the file across
+sessions, including with `-V`. The final checksum covers the assembled file.
 
-Both TUI and plain text modes show per-worker status:
+```sh
+bcmr copy --direct=direct -P 4 -V 'host:disk.img' ./disk.img
+bcmr copy --direct=ssh -P 1 -V 'host:disk.img' ./disk.img
+BCMR_SFTP_REQUESTS=1 bcmr copy --remote-backend=sftp -V 'restricted:disk.img' ./
+```
 
-```
-Uploading: [████████░░░░░░░░░░░░░░░░░░] 42% [3/4w]
-150 MiB / 350 MiB | 45.5 MiB/s | ETA: 04:32
-[1] large.iso 53% | [2] backup.tar 78% | [3] data.csv 12% | [4] idle
-```
+Try each example with an unused destination. An unavailable direct connection
+can fall back to serve over SSH. A partial pool can keep its healthy connections.
+A cryptographic failure stops the operation. Once payload transfer begins,
+BCMR does not replay it on another backend. See [transfer backends](./transfer-backends.md)
+for SFTP window tuning and unsupported combinations.
+
+[Inline progress](./progress-display.md) shows the negotiated backend and active
+files. A striped download is still one file. Plain output summarizes the whole
+command. JSON includes the chosen `backend` and optional `fallback_reasons`.
 
 ## Compression
 
@@ -98,7 +115,7 @@ BCMR has **two separate** compression layers. Know the difference:
 ### SSH-Level (legacy SSH path)
 
 When the remote doesn't have bcmr installed and transfers fall back
-to SCP, the SSH transport can compress with zlib. Configure in
+to SSH shell streaming, the SSH transport can use zlib. Configure in
 `[scp]` of the config file:
 
 | Value | Behavior |
@@ -113,9 +130,8 @@ In `auto` mode, files with known compressed extensions (`.gz`, `.zip`, `.mp4`, `
 
 When both sides speak the [serve protocol](#serve-protocol-accelerated-transfers),
 per-block LZ4 or Zstd compression is negotiated in the handshake.
-This is **separate from and faster than** SSH's zlib — Zstd-3
-runs at ~320 MB/s encode with ~5× reduction on source text, vs
-zlib at roughly a tenth of that.
+Compression ratios and CPU costs vary by data and platform. Use `none` to
+disable serve frame compression.
 
 | `--compress` mode | Caps advertised | Negotiated result |
 |---|---|---|
@@ -124,23 +140,15 @@ zlib at roughly a tenth of that.
 | `lz4` | LZ4 only | LZ4 if server also has it, else raw |
 | `none`/`off` | none | raw `Data` frames only |
 
-Each 4 MiB block is auto-skipped (sent raw) when compression would
-bring it to more than 95 % of the original — so already-compressed
-files (`.jpg`, `.zst`, `/dev/urandom`) pay almost nothing for
-having compression enabled. See the
-[Wire Protocol ablation](/ablation/wire-protocol#experiment-12-wire-compression-across-real-hosts)
-for measured ratios and throughput across real links.
+If a compressed block would exceed 95% of its original size, the sender
+uses the raw block. See [wire compression measurements](/ablation/wire-protocol#experiment-12-wire-compression-across-real-hosts).
 
 ## Serve Protocol (Accelerated Transfers)
 
-When the remote host also has a matching bcmr version, transfers
-automatically use the **bcmr serve protocol** — a binary frame
-protocol over persistent SSH sessions. This eliminates per-file SSH
-process overhead and enables server-side hashing.
-
-The current wire version is 2 and intentionally does not accept v1
-PUT semantics. If the remote is missing bcmr or has a mismatched
-protocol, bcmr prints a fallback warning and uses legacy SSH shell commands.
+Compatible peers use wire version 2 over persistent SSH sessions or an
+explicitly requested encrypted direct data channel. Planning, attribute work
+and staged publication can still require SSH commands. If serve is unavailable
+or incompatible, eligible operations can fall back to SSH shell streams.
 
 ### Installing bcmr on Remote
 
@@ -163,25 +171,33 @@ Hosts run sequentially. A failed host does not stop later hosts; the final summa
 
 `--sudo` uses a native SSH terminal for password authentication when stdin and stderr are terminals. Non-interactive and `--json` runs use `sudo -n` and report missing passwordless permissions. SSH login still uses configured keys in batch mode.
 
-### Serve Protocol Benefits
+Deployment checks the release archive against the matching SHA-256 manifest
+when downloading. It hashes the staged executable before invoking `--version`
+as the login user. A missing or mismatched checksum stops installation. The
+manifest and archive share the release channel. See [deploy](../commands/deploy.md).
 
-| | Legacy SSH | Serve Protocol |
-|---|---|---|
-| Connection setup | New process per file | Persistent session or bounded pool |
-| File listing | `ssh find` (shell parsing) | Binary LIST message |
-| Hash verification | Transfer data back to local | Server-side BLAKE3 computation |
-| Upload verification | Re-download to verify | Server returns hash in PUT response |
-| Per-file overhead | ~50ms (process spawn) | ~0.1ms (message frame) |
+### Verifying remote transfers
 
-### Verifying Remote Transfers
-
-```bash
-# Upload with integrity verification
+```sh
 bcmr copy -V local_file.txt user@host:/backup/
-
-# With serve protocol, the server computes the hash after writing
-# and returns it — no need to re-transfer data for verification
+bcmr check -V local_file.txt user@host:/backup/
 ```
+
+`copy -V` checks file content before publishing each destination. With
+`bcmr serve`, a verified download compares the local staged file with a
+fresh hash of the remote source after receipt. This adds disk reads, not
+another full download.
+
+SFTP, mixed-source copies and relays compare the transferred content with
+both a fresh source read and the staged destination. A remote source can
+therefore cross the network twice. Verification reads are outside the
+payload limiter and do not increment `bytes_transferred`. Wait for the
+final result, even when the progress bar reaches 100%.
+
+Do not edit source files in place during a transfer. Detected changes stop
+publication of the affected file; these checks do not create a snapshot.
+A native rename during `move -V` is not a content check. Cancellation does
+not roll back files already published.
 
 ### Atomic Upload and Overwrite Policy
 
@@ -204,7 +220,7 @@ validates the declared length and hash, and only then publishes the
 file. An interrupted forced replacement retains the old final path.
 Pipelined directory uploads keep this property per file.
 
-Fresh legacy SSH uploads also use a private stage. Uploads with `-p` or `-V`
+Legacy SSH uploads also use a private stage, including resumed writes. Uploads with `-p` or `-V`
 finalize attributes and verification in a private stage before publication.
 Those SSH-assisted final renames cannot provide checked directory fsync:
 `--sync` therefore refuses legacy uploads, link-preserving uploads, and uploads
@@ -238,16 +254,13 @@ upload after upgrading warms this scoped cache. Other platforms, including FreeB
 blocks without caching them. Unavailable or unsafe cache storage disables this
 optional acceleration while ordinary transfers continue.
 
-This fires automatically on every PUT of a large enough file —
-no flag is needed to enable it. The benefit is obvious only on
-repeat uploads of the same artifact (dev-loop style): the second
-upload skips every block the server already has.
+Deduplication applies to eligible transfers when negotiated. The client
+streams normally if the manifest would be too large. A bandwidth limit can
+also disable this shortcut. A cache hit avoids sending the corresponding
+payload, while metadata and integrity traffic remain.
 
 ```bash
-# First run: all 64 MiB on the wire
 bcmr copy build/artifact.bin user@host:/deploy/
-
-# Second run: every block is a CAS hit, no bytes on the wire
 bcmr copy build/artifact.bin user@host:/deploy/alt-name.bin
 ```
 
@@ -256,34 +269,18 @@ for the protocol trace.
 
 ### Fast Mode (`--fast`)
 
-Trades server-side BLAKE3 for lower CPU:
-
-```bash
-# Server's Ok response carries hash:None.
-bcmr copy --fast user@host:/big.bin ./local.bin
-
-# Combine with -V to re-hash the dst client-side:
-bcmr copy --fast -V user@host:/big.bin ./local.bin
-```
-
-When the server is Linux and `--compress=none` is also set,
-`--fast` additionally engages `splice(2)` for the file → stdout
-path. The splice implementation is currently
-[not yet a win in all cases](/ablation/wire-protocol#experiment-14-cap-fast-real-numbers);
-`--fast` is honest about this trade-off and documented in the
-Internals.
-
-Default is always off — `--fast` is an explicit opt-out of
-server-side integrity verification.
+`--fast` requests a server-side GET without the normal content hash. It is
+off by default. `-V` takes precedence and suppresses this request. Measure
+before enabling it. See [the fast-path experiments](/ablation/wire-protocol#experiment-14-cap-fast-real-numbers).
 
 ## How It Works
 
 - Uses your existing SSH configuration (`~/.ssh/config`, keys, etc.)
 - Validates SSH connectivity before starting transfers
 - **Serve mode**: launches `bcmr serve --root /` on remote via SSH, communicates via binary protocol over stdin/stdout
-- **Legacy mode**: reuses SSH connections via ControlMaster by
-  default; `BCMR_SSH_NO_MULTIPLEX=1` opts out when the remote sshd is
-  tuned for independent connection bursts
+- **Legacy mode** uses a private ControlMaster socket scoped to this command.
+  Set `BCMR_SSH_NO_MULTIPLEX=1` to disable reuse. See [SSH options](./ssh-options.md).
+
 - **Serve pool**: explicitly disables ControlMaster so parallel
   members are independent TCP/cipher streams even when user SSH
   config enables multiplexing

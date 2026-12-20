@@ -5,11 +5,8 @@ use crate::core::star::matches_component;
 use std::ffi::OsStr;
 
 async fn query(remote: &RemotePath, command: String) -> Result<Vec<u8>, BcmrError> {
-    let output = ssh_command(&remote.ssh_target())
-        .arg(command)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
+    let output =
+        super::ssh_cmd::capture_listing(ssh_command(&remote.ssh_target()).arg(command)).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let context = format!("Cannot expand remote source '{remote}'");

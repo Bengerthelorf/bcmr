@@ -1,15 +1,18 @@
-//! Fresh uploads publish only after content, verification and metadata succeed.
+//! Fresh and resumed uploads publish only after content, verification and metadata succeed.
 //!
 //! Shell peers cannot provide AtomicFile's handle-bound transaction or durable
 //! directory fsync. Existing security attributes are copied with checked GNU
 //! or native macOS tools before exact-target publication.
-use super::ssh_cmd::{shell_escape, ssh_command, ssh_error_message};
+use super::ssh_cmd::{command_error_message, shell_escape, ssh_command};
 use super::RemotePath;
 use crate::core::error::BcmrError;
 
 const ID_FUNCTION: &str = r#"
 entry_id() {
     LC_ALL=C stat -c '%d %i' "$1" 2>/dev/null || LC_ALL=C stat -f '%d %i' "$1"
+}
+resume_id() {
+    LC_ALL=C stat -c '%d %i %s %Y %Z' "$1" 2>/dev/null || LC_ALL=C stat -f '%d %i %z %m %c' "$1"
 }
 "#;
 
@@ -24,6 +27,7 @@ pub struct StagedUpload {
     mode: u32,
     allow_overwrite: bool,
     prepared_identity: Option<String>,
+    resume_identity: Option<String>,
     prepared_symlink: bool,
     committed: bool,
 }
@@ -42,8 +46,11 @@ impl StagedUpload {
 parent=$1
 name=$2
 allow=$3
-cd "$parent" || exit 1
-parent=$(pwd -P) || exit 1
+case "$parent" in /*) ;; *) parent=./$parent ;; esac
+if [ ! -d "$parent" ]; then mkdir -p "$parent" || exit 1; fi
+CDPATH= cd -P "$parent" || exit 1
+# Command substitution would strip trailing newlines from this directory.
+parent=$PWD
 parent_id=$(entry_id .) || exit 1
 if [ ! -L "./$name" ] && [ -e "./$name" ] && [ ! -f "./$name" ]; then
     printf '%s\n' 'upload destination is not a regular file' >&2
@@ -73,13 +80,12 @@ directory_id=$(entry_id "./$directory") || {{ rmdir "./$directory"; exit 1; }}
 printf '%s\000%s\000%s\000%s\000%s\000' "$parent" "$directory" "$parent_id" "$directory_id" "$security"
 "#
         );
-        let output = ssh_command(&target.ssh_target())
-            .arg(command(
+        let output =
+            super::ssh_cmd::capture_metadata(ssh_command(&target.ssh_target()).arg(command(
                 &script,
                 "bcmr-upload-create",
                 &[parent, name, if allow_overwrite { "1" } else { "0" }],
-            ))
-            .output()
+            )))
             .await?;
         checked_status(&output, "Failed to create private upload staging")?;
         let fields: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
@@ -94,7 +100,10 @@ printf '%s\000%s\000%s\000%s\000%s\000' "$parent" "$directory" "$parent_id" "$di
         };
         let parent = field(0)?;
         let directory = field(1)?;
-        if !directory.starts_with(".bcmr.upload.") || directory.contains('/') {
+        if !parent.starts_with('/')
+            || !directory.starts_with(".bcmr.upload.")
+            || directory.contains('/')
+        {
             return Err(BcmrError::InvalidInput(
                 "invalid upload transaction name".into(),
             ));
@@ -137,6 +146,7 @@ printf '%s\000%s\000%s\000%s\000%s\000' "$parent" "$directory" "$parent_id" "$di
             mode,
             allow_overwrite,
             prepared_identity: None,
+            resume_identity: None,
             prepared_symlink: false,
             committed: false,
         })
@@ -163,6 +173,44 @@ payload="./$directory/$name"
             shell_escape(&self.name),
             shell_escape(&self.directory_id)
         )
+    }
+
+    /// Make a private prefix copy on the peer. Only the suffix crosses SSH.
+    /// Validate the original again at publication, including after -p and -V.
+    pub async fn seed_prefix(&mut self, length: u64) -> Result<(), BcmrError> {
+        let script = format!(
+            r#"{}
+[ ! -L "./$name" ] && [ -f "./$name" ] || exit 1
+before=$(resume_id "./$name") || exit 1
+set -- $before
+[ "$3" = "{length}" ] || exit 1
+umask 077
+set -C
+cat "./$name" > "$payload" || exit 1
+[ "$(resume_id "./$name")" = "$before" ] || exit 1
+set -- $(resume_id "$payload")
+[ "$3" = "{length}" ] || exit 1
+printf '%s' "$before"
+"#,
+            self.guard()
+        );
+        let output = super::ssh_cmd::capture_metadata(
+            ssh_command(&self.remote.ssh_target()).arg(command(&script, "bcmr-upload-seed", &[])),
+        )
+        .await?;
+        checked_status(&output, "Failed to stage existing upload prefix")?;
+        let id = String::from_utf8_lossy(&output.stdout);
+        let fields = id.split_whitespace().collect::<Vec<_>>();
+        if fields.len() != 5
+            || !fields.iter().all(|field| field.parse::<i128>().is_ok())
+            || fields[2].parse::<u64>().ok() != Some(length)
+        {
+            return Err(BcmrError::InvalidInput(
+                "invalid remote resume identity".into(),
+            ));
+        }
+        self.resume_identity = Some(id.into_owned());
+        Ok(())
     }
 
     /// Restore portable destination security before optional source `-p` attrs.
@@ -201,9 +249,12 @@ fi
             "{}[ ! -L \"$payload\" ] && [ -f \"$payload\" ] || exit 1\n{}{}chmod {:o} \"$payload\" || exit 1\nentry_id \"$payload\"\n",
             self.guard(), security_copy, ownership, self.mode
         );
-        let output = ssh_command(&self.remote.ssh_target())
-            .arg(command(&script, "bcmr-upload-prepare", &[]))
-            .output()
+        let output =
+            super::ssh_cmd::capture_metadata(ssh_command(&self.remote.ssh_target()).arg(command(
+                &script,
+                "bcmr-upload-prepare",
+                &[],
+            )))
             .await?;
         checked_status(&output, "Failed to prepare upload security metadata")?;
         let identity = String::from_utf8(output.stdout)
@@ -221,9 +272,12 @@ fi
             "{}[ -L \"$payload\" ] || exit 1\nentry_id \"$payload\"\n",
             self.guard()
         );
-        let output = ssh_command(&self.remote.ssh_target())
-            .arg(command(&script, "bcmr-upload-prepare-link", &[]))
-            .output()
+        let output =
+            super::ssh_cmd::capture_metadata(ssh_command(&self.remote.ssh_target()).arg(command(
+                &script,
+                "bcmr-upload-prepare-link",
+                &[],
+            )))
             .await?;
         checked_status(&output, "Failed to prepare staged link")?;
         let identity = String::from_utf8(output.stdout)
@@ -263,14 +317,17 @@ fi
         } else {
             "[ ! -L \"$payload\" ] && [ -f \"$payload\" ]"
         };
+        let resume_guard = self.resume_identity.as_ref().map(|id| format!(
+            r#"[ ! -L "./$name" ] && [ -f "./$name" ] && [ "$(resume_id "./$name")" = '{}' ] || exit 1
+"#, shell_escape(id))).unwrap_or_default();
         let script = format!(
-            "{}{} || exit 1\n[ \"$(entry_id \"$payload\")\" = '{}' ] || exit 1\n{}rmdir \"./$directory\" || exit 1\n",
+            "{}{} || exit 1\n[ \"$(entry_id \"$payload\")\" = '{}' ] || exit 1\n{resume_guard}{}rmdir \"./$directory\" || exit 1\n",
             self.guard(), kind_guard, shell_escape(identity), publish
         );
-        let output = ssh_command(&self.remote.ssh_target())
-            .arg(command(&script, "bcmr-upload-commit", &[]))
-            .output()
-            .await?;
+        let output = super::ssh_cmd::capture_metadata(
+            ssh_command(&self.remote.ssh_target()).arg(command(&script, "bcmr-upload-commit", &[])),
+        )
+        .await?;
         checked_status(&output, "Failed to publish staged upload")?;
         self.committed = true;
         Ok(())
@@ -285,9 +342,12 @@ fi
             "{}rm -f \"$payload\" && rmdir \"./$directory\"\n",
             self.guard()
         );
-        let _ = ssh_command(&self.remote.ssh_target())
-            .arg(command(&script, "bcmr-upload-cleanup", &[]))
-            .output()
+        let _ =
+            super::ssh_cmd::capture_metadata(ssh_command(&self.remote.ssh_target()).arg(command(
+                &script,
+                "bcmr-upload-cleanup",
+                &[],
+            )))
             .await;
     }
 }
@@ -304,7 +364,8 @@ fn checked_status(output: &std::process::Output, context: &str) -> Result<(), Bc
     if output.status.success() {
         return Ok(());
     }
-    Err(BcmrError::InvalidInput(ssh_error_message(
+    Err(BcmrError::InvalidInput(command_error_message(
+        output.status,
         &String::from_utf8_lossy(&output.stderr),
         context,
     )))

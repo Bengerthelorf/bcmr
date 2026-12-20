@@ -3,6 +3,7 @@
 //! Canonicalization retains in-root symlink semantics. Unix operations then
 //! traverse the resulting components from the retained root, without following
 //! any replacement symlink. Portable targets keep the documented path checks.
+use crate::core::io::FileFingerprint;
 use anyhow::{bail, Result};
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -44,12 +45,9 @@ impl RootFs {
     pub(super) fn new(root: &Path) -> Result<Self> {
         #[cfg(unix)]
         let handle = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(search_flags())
-                .open(root)?;
-            same_file::Handle::from_file(file)?
+            use rustix::fs::{open, Mode, OFlags};
+            let flags = OFlags::from_bits_retain(search_flags() as _);
+            same_file::Handle::from_file(open(root, flags, Mode::empty())?.into())?
         };
         #[cfg(not(unix))]
         let handle = same_file::Handle::from_path(root)?;
@@ -129,7 +127,7 @@ impl RootFs {
         super::validate_path(raw, &self.path)
     }
 
-    pub(super) fn read(&self, physical: &Path) -> Result<File> {
+    pub(super) fn read(&self, physical: &Path) -> Result<(File, FileFingerprint)> {
         #[cfg(unix)]
         let file = {
             let (parent, name) = self.parent(physical, false, false)?;
@@ -142,10 +140,28 @@ impl RootFs {
         };
         #[cfg(not(unix))]
         let file = File::open(self.portable_path(physical)?)?;
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             bail!("serve source is not a regular file");
         }
-        Ok(file)
+        Ok((file, FileFingerprint::from_metadata(&metadata)))
+    }
+
+    pub(super) fn confirm_read(&self, path: &str, expected: &FileFingerprint) -> Result<()> {
+        match self.read(Path::new(path)) {
+            Ok((_, current)) if current == *expected => Ok(()),
+            Err(error)
+                if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+                    !matches!(
+                        cause.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                }) =>
+            {
+                Err(error)
+            }
+            _ => bail!("serve: source changed while being read"),
+        }
     }
 
     pub(super) fn info(&self, physical: &Path) -> Result<FileInfo> {

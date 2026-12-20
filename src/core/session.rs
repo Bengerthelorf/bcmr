@@ -10,6 +10,9 @@ const SESSION_VERSION: u8 = 2;
 const BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 const SESSION_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 const HASH_LEN: usize = 32;
+// Enough for roughly 8 TiB of 4 MiB checkpoints. Bound both sparse files
+// and a concurrent writer growing a record after the initial metadata check.
+const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
 const SERIALIZE_FIXED_OVERHEAD: usize = 256;
 
 #[derive(Debug)]
@@ -79,29 +82,44 @@ impl Session {
     }
 
     fn load_impl(src: &Path, dst: &Path, remove_expired: bool) -> io::Result<Option<Self>> {
+        use std::io::Read;
         let path = Self::session_path(src, dst);
-        let data = match fs::read(&path) {
-            Ok(data) => data,
+        let mut file = match durable_io::state_dir(path.parent().expect("session directory"), false)
+            .and_then(|_| durable_io::open_regular(&path))
+        {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        let oversized =
+            || io::Error::new(io::ErrorKind::InvalidData, "resume session exceeds 64 MiB");
+        if file.metadata()?.len() > MAX_SESSION_BYTES as u64 {
+            return Err(oversized());
+        }
+        let mut data = Vec::new();
+        (&mut file)
+            .take(MAX_SESSION_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() > MAX_SESSION_BYTES {
+            return Err(oversized());
+        }
         let Some(session) = Self::deserialize(&data) else {
             return Ok(None);
         };
 
+        if session.src_path != src || session.dst_path != dst {
+            return Ok(None);
+        }
+
         let age = now_secs().saturating_sub(session.updated_at);
         if age > SESSION_MAX_AGE_SECS {
             if remove_expired {
-                match fs::remove_file(&path) {
+                match durable_io::remove_observed(&path, file) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
-            return Ok(None);
-        }
-
-        if session.src_path != src || session.dst_path != dst {
             return Ok(None);
         }
 
@@ -129,32 +147,40 @@ impl Session {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let dir = session_dir();
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
-
         let path = Self::session_path(&self.src_path, &self.dst_path);
-        let tmp_path = path.with_extension("tmp");
-
+        let dir = path.parent().expect("session directory");
+        durable_io::state_dir(dir, true)?;
+        if self.block_hashes.len() > MAX_SESSION_BYTES / HASH_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resume session exceeds 64 MiB",
+            ));
+        }
         let data = self.serialize();
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(&data)?;
-        durable_io::durable_sync(&f)?;
-        drop(f);
-
-        fs::rename(&tmp_path, &path)?;
-        durable_io::durable_sync_dir(&dir)?;
-
-        Ok(())
+        if data.len() > MAX_SESSION_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "resume session exceeds 64 MiB",
+            ));
+        }
+        let mut stage = tempfile::Builder::new()
+            .prefix(".bcmr.session.")
+            .tempfile_in(dir)?;
+        stage.write_all(&data)?;
+        durable_io::durable_sync(stage.as_file())?;
+        stage.persist(&path).map_err(|error| error.error)?;
+        durable_io::durable_sync_dir(dir)
     }
 
     pub fn remove(src: &Path, dst: &Path) {
         let path = Self::session_path(src, dst);
-        let _ = fs::remove_file(path);
+        if durable_io::state_dir(path.parent().expect("session directory"), false).is_ok()
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+        {
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[cfg(test)]
@@ -659,6 +685,50 @@ mod tests {
         assert_eq!(loaded.block_hashes.len(), 1);
 
         Session::remove(&src, &dst);
+    }
+
+    #[test]
+    fn session_load_rejects_oversized_sparse_records_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        let session = Session::new(&src, &dst, 0, 0, 0);
+        session.save().unwrap();
+        let path = Session::session_path(&src, &dst);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(MAX_SESSION_BYTES as u64 + 1)
+            .unwrap();
+        let result = Session::try_load_read_only(&src, &dst);
+        Session::remove(&src, &dst);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_ignores_predictable_temp_names_and_never_reads_through_a_link() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("target");
+        let session = Session::new(&src, &dst, 0, 0, 0);
+        let path = Session::session_path(&src, &dst);
+        let old_tmp = path.with_extension("tmp");
+        durable_io::state_dir(path.parent().unwrap(), true).unwrap();
+        fs::write(&src, b"unchanged").unwrap();
+        symlink(&src, &old_tmp).unwrap();
+        session.save().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        fs::remove_file(old_tmp).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"unchanged");
+        fs::remove_file(&path).unwrap();
+        symlink(&src, &path).unwrap();
+        assert!(Session::load(&src, &dst).is_err());
+        Session::remove(&src, &dst);
+        assert!(path.is_symlink());
+        fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

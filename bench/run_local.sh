@@ -1,45 +1,57 @@
 #!/usr/bin/env bash
-# Local copy benchmark: bcmr vs cp vs rsync vs tar pipe.
-#
-# Usage: run_local.sh <kind> [bcmr_binary]
-set -eu
-
-kind="${1:-many-small}"
-bcmr="${2:-/Users/snaix/Documents/bcmr/target/release/bcmr}"
-
-if [ ! -x "$bcmr" ]; then
-    echo "bcmr binary not found or not executable: $bcmr" >&2
-    exit 1
+# Usage: run_local.sh [--sweep] [kind] [bcmr_binary]
+set -euo pipefail
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+mode=local
+default_kind=many-small
+if [[ ${1:-} == --sweep ]]; then
+    shift
+    mode=sweep
+    default_kind=many-medium
 fi
+kind=${1:-$default_kind}
+BCMR_BENCH_BIN=${2:-${BCMR:-$here/../target/release/bcmr}}
+if [[ $# -gt 2 || ! -f "$BCMR_BENCH_BIN" || ! -x "$BCMR_BENCH_BIN" ]]; then
+    echo "Usage: $0 [--sweep] [kind] [executable bcmr binary]" >&2
+    exit 2
+fi
+command -v hyperfine >/dev/null || { echo "Install hyperfine for local comparisons" >&2; exit 1; }
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/bcmr-bench.XXXXXXXXXX")
+BCMR_BENCH_SRC="$work/src"
+BCMR_BENCH_DST="$work/dst"
+export BCMR_BENCH_BIN BCMR_BENCH_SRC BCMR_BENCH_DST
+cleanup() {
+    rm -rf -- "$work/src" "$work/dst"
+    # Keep only the reports, or remove an empty workspace after an error.
+    rmdir -- "$work" 2>/dev/null || true
+}
+trap cleanup EXIT
+"$here/gen_workload.sh" "$BCMR_BENCH_SRC" "$kind"
+echo "bcmr=$("$BCMR_BENCH_BIN" --version)"
+echo "report_dir=$work"
 
-bench_dir=/tmp/bcmr-bench
-src="$bench_dir/src"
-dst="$bench_dir/dst"
-
-"$(dirname "$0")/gen_workload.sh" "$src" "$kind"
-
-echo
-echo "=== local copy bench: $kind ==="
-echo "bcmr: $("$bcmr" --version)"
-echo
-
-# Warmup once to prime the OS cache in the same way for all tools.
-"$bcmr" copy -r "$src/" "$dst-warmup/" >/dev/null 2>&1 || true
-rm -rf "$dst-warmup"
-
-hyperfine \
-    --warmup 1 \
-    --runs 5 \
-    --export-markdown "$bench_dir/local-$kind.md" \
-    --export-json "$bench_dir/local-$kind.json" \
-    --prepare "rm -rf $dst" \
-    --command-name "bcmr copy -r" "$bcmr copy -r $src/ $dst/" \
-    --prepare "rm -rf $dst" \
-    --command-name "cp -R" "cp -R $src/ $dst/" \
-    --prepare "rm -rf $dst" \
-    --command-name "rsync -a" "rsync -a $src/ $dst/" \
-    --prepare "rm -rf $dst && mkdir -p $dst" \
-    --command-name "tar | tar" "bash -c 'tar -C $src -cf - . | tar -C $dst -xf -'"
-
-echo
-cat "$bench_dir/local-$kind.md"
+# Hyperfine invokes a shell. Expand paths only as quoted variables in that
+# shell, so spaces or shell metacharacters in a checkout never become code.
+prepare='rm -rf -- "$BCMR_BENCH_DST" && mkdir "$BCMR_BENCH_DST"'
+copy='"$BCMR_BENCH_BIN" copy --progress=off -r --no-deref'
+paths='"$BCMR_BENCH_SRC/." "$BCMR_BENCH_DST/"'
+args=()
+if [[ $mode == sweep ]]; then
+    for jobs in 1 2 4 8 16 32; do
+        args+=(--command-name "bcmr -j$jobs" "$copy -j $jobs $paths")
+    done
+else
+    args+=(
+        --command-name "bcmr copy -r" "$copy $paths"
+        --command-name "cp -R" "cp -R $paths"
+        --command-name "rsync -a" 'rsync -a "$BCMR_BENCH_SRC/" "$BCMR_BENCH_DST/"'
+        --command-name "tar | tar" 'set -o pipefail; tar -C "$BCMR_BENCH_SRC" -cf - . | tar -C "$BCMR_BENCH_DST" -xf -'
+    )
+fi
+hyperfine --shell=bash --warmup 1 --runs 5 \
+    --export-markdown "$work/$mode-$kind.md" \
+    --export-json "$work/$mode-$kind.json" \
+    --prepare "$prepare" --cleanup 'diff -qr "$BCMR_BENCH_SRC" "$BCMR_BENCH_DST"' \
+    "${args[@]}"
+cat "$work/$mode-$kind.md"

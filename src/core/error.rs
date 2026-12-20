@@ -3,7 +3,7 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum BcmrError {
-    #[error("IO error: {0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 
     #[error("Configuration error: {0}")]
@@ -30,6 +30,9 @@ pub enum BcmrError {
     #[error("Destination '{0}' changed while the copy was in progress")]
     DestinationChanged(PathBuf),
 
+    #[error("Source '{0}' changed during the operation")]
+    SourceChanged(PathBuf),
+
     #[error("Source '{0}' not found")]
     SourceNotFound(PathBuf),
 
@@ -42,11 +45,33 @@ pub enum BcmrError {
     #[error("Operation cancelled")]
     Cancelled,
 
+    #[error("SSH host key verification failed. Verify the server identity and trusted host keys before retrying.")]
+    SshHostKeyVerificationFailed,
+
+    #[error("SSH authentication failed (check credentials/keys)")]
+    SshAuthenticationFailed,
+
     #[error("Cryptographic failure: {0}")]
     CryptoFailure(String),
 }
 
 impl BcmrError {
+    pub(crate) fn unexpected_eof(message: impl Into<String>) -> Self {
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            message.into(),
+        ))
+    }
+
+    pub(crate) fn prohibits_fallback(&self) -> bool {
+        matches!(
+            self,
+            Self::CryptoFailure(_)
+                | Self::SshHostKeyVerificationFailed
+                | Self::SshAuthenticationFailed
+        )
+    }
+
     pub fn invalid_source_file_name() -> Self {
         BcmrError::InvalidInput("Invalid source file name".into())
     }

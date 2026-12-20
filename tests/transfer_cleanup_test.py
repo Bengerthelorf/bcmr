@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Move cleanup and overwrite consent through real CLI/SSH boundary fixtures."""
+import json
 import os
 from pathlib import Path
 import pty
+import signal
 import subprocess
 import unittest
 
@@ -27,6 +29,55 @@ class TransferCleanupTests(unittest.TestCase):
         return (source, destination,
                 f"{host}:{source}" if mode.startswith("download") else str(source),
                 f"{host}:{destination}" if mode.startswith("upload") else str(destination))
+
+    def test_interrupted_transfers_discard_only_owned_stages(self):
+        self.env.update(SSH_CONNECTION="127.0.0.1 40000 127.0.0.1 22")
+        for host, route, backend in (("fixture", "direct", "direct"),
+                                     ("fixture", "ssh", "serve"), ("legacy", "ssh", "ssh")):
+            for upload in (True, False):
+                for count, stop in ((1, signal.SIGINT), (4, signal.SIGTERM)):
+                    with self.subTest(backend=backend, upload=upload, count=count):
+                        case = f"{backend}-{upload}-{count}"
+                        source = (self.local if upload else self.home) / case
+                        target = (self.home if upload else self.dest) / case
+                        source.mkdir()
+                        target.mkdir()
+                        self.put(target, ".bcmr.receive.unrelated/keep", "unrelated")
+                        names = [f"file-{index}" for index in range(count)]
+                        for name in names:
+                            (source / name).write_bytes(os.urandom(640 * 1024))
+                            (target / name).write_bytes(b"original")
+                        before = set(target.rglob("*"))
+                        paths = [str(source / name) if upload else f"{host}:{source / name}"
+                                 for name in names]
+                        args = [fixture.BCMR, "--json", "copy", "-fyV", "-P", str(count),
+                                "--direct=" + route, "--compress=none", "--bandwidth-limit=256KiB",
+                                *paths, f"{host}:{target}/" if upload else str(target)]
+                        with subprocess.Popen(args, cwd=self.local, env=self.env, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE, text=True) as child:
+                            events = []
+                            sent = False
+                            try:
+                                for line in child.stdout:
+                                    event = json.loads(line)
+                                    events.append(event)
+                                    if not sent and event["type"] == "progress" and event["bytes_done"]:
+                                        child.send_signal(stop)
+                                        sent = True
+                                self.assertTrue(sent, events)
+                                self.assertEqual(child.wait(timeout=8), 128 + stop, events)
+                                self.assertEqual(child.stderr.read(), "")
+                            finally:
+                                if child.poll() is None:
+                                    child.kill()
+                        self.assertEqual(sum(event["type"] == "result" for event in events), 1)
+                        self.assertEqual(events[-1]["error_kind"], "cancelled")
+                        self.assertEqual(events[-1]["backend"], backend)
+                        self.assertNotIn("verified", events[-1])
+                        self.assertEqual(set(target.rglob("*")), before)
+                        self.assertEqual((target / ".bcmr.receive.unrelated/keep").read_text(), "unrelated")
+                        for name in names:
+                            self.assertEqual((target / name).read_bytes(), b"original")
 
     def test_remote_force_requires_the_same_nonterminal_consent_as_local(self):
         for mode in ("upload-serve", "upload-legacy", "download-serve", "download-legacy"):
@@ -112,10 +163,36 @@ class TransferCleanupTests(unittest.TestCase):
         self.assertTrue(late.exists(), "cleanup recursively deleted a newly arrived file")
         self.assertEqual(late.read_text(), "created after source expansion")
         self.assertFalse((tree / "move.txt").exists())
+        for target in (self.home / "out/tree", self.dest / "out/tree"):
+            self.assertEqual((target / "move.txt").read_text(), "move")
+            self.assertFalse((target / late.name).exists(), "fan-out copied an unselected file")
+
+    def test_move_keeps_source_when_a_previous_local_delivery_changes(self):
+        source = self.put(self.local, "document.txt", "original")
+        first = self.dest / "first.txt"
+        marker = self.root / "first-was-replaced"
+        self.inject_transport_before_exec("""
+if os.path.exists(%r) and not os.path.exists(%r):
+    saved = os.stat(%r)
+    with open(%r, 'w') as stream:
+        stream.write('replaced')
+    os.utime(%r, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    open(%r, 'w').close()
+""" % (str(first), str(marker), str(first), str(first), str(first), str(marker)))
+        result = self.run_bcmr(
+            "move", "-V", source, "--to", first, "--to", f"fixture:{self.home / 'second.txt'}")
+        self.assertTrue(marker.exists(), "first delivery was not changed")
+        self.assertEqual(first.read_text(), "replaced")
+        self.assertEqual((self.home / "second.txt").read_text(), "original")
+        self.assertTrue(source.exists(), "move lost its source after a target changed")
+        self.assertEqual(source.read_text(), "original")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_changed_source_is_preserved_after_remote_copy(self):
         source = self.put(self.local, "source.txt", "original bytes")
         destination = self.home / "target.txt"
+        # Keep this metadata change visible even on coarse filesystem clocks.
+        os.utime(source, (1_500_000_000, 1_500_000_000))
         marker = self.root / "changed-source-fault-reached"
         self.inject_transport_before_exec('''
 if (words[:2] == ['bcmr', 'serve'] or
@@ -125,8 +202,13 @@ if (words[:2] == ['bcmr', 'serve'] or
     with open(%r, 'w') as stream:
         stream.write('modified bytes')
 ''' % (str(marker), str(marker), str(source)))
-        result = self.run_bcmr("move", source, f"fixture:{destination}")
+        result = self.run_bcmr("move", "--json", source, f"fixture:{destination}")
         self.assertTrue(marker.exists(), "source mutation fault was not reached")
+        event = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(event["type"], "result")
+        self.assertEqual(event["error_kind"], "source_changed", event)
+        self.assertIn(str(source), event["error"])
+        self.assertEqual(result.stderr, "")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(source.exists(), "move deleted an uncaptured source version")
         self.assertEqual(source.read_text(), "modified bytes")

@@ -19,15 +19,17 @@ flags:
   - { f: "-V, --verify",        t: bool,                     d: "false",      x: "recompute blake3 after copy" }
   - { f: "-C, --resume",        t: bool,                     d: "false",      x: "resume interrupted copies using available saved state and hashes" }
   - { f: "-s, --strict",        t: bool,                     d: "false",      x: "strict blake3 partial-hash resume" }
-  - { f: "-a, --append",        t: bool,                     d: "false",      x: "append to a partial file; local checks size, remote checks prefix hash" }
+  - { f: "-a, --append",        t: bool,                     d: "false",      x: "append to a partial file (local without -V or -s trusts size)" }
   - { f: "--sync",              t: bool,                     d: "false",      x: "fsync after copy" }
-  - { f: "--reflink",           t: "auto|force|disable",     d: "auto",       x: "copy-on-write mode" }
-  - { f: "--sparse",            t: "auto|force|disable",     d: "auto",       x: "sparse file handling" }
-  - { f: "-P, --parallel <N>",  t: int,                      d: "config",     x: "parallel ssh transfers for remote copy" }
-  - { f: "-j, --jobs <N>",      t: int,                      d: "min(CPU,8)", x: "max concurrent local file copies" }
+  - { f: "--reflink",           t: "auto|force|disable",     d: "auto",       x: "copy-on-write mode, force requires local paths" }
+  - { f: "--sparse",            t: "auto|force|disable",     d: "auto",       x: "sparse file handling, force requires local paths" }
+  - { f: "-P, --parallel <N>",  t: int,                      d: "config",     x: "remote connection or worker limit, 1–128" }
+  - { f: "-j, --jobs <N>",      t: int,                      d: "min(CPU,8)", x: "local file worker limit, 1–128" }
+  - { f: "--bandwidth-limit <RATE>", t: str,                 d: "unlimited", x: "share one payload limit across workers and targets, e.g. 10MiB/s" }
+  - { f: "--remote-backend",    t: "auto|ssh|sftp",         d: "auto",      x: "choose the SSH command or SFTP subsystem backend" }
   - { f: "--compress",          t: "auto|zstd|lz4|none",     d: "auto",       x: "remote-wire compression" }
-  - { f: "--fast",              t: bool,                     d: "false",      x: "remote only: skip server-side blake3; linux splice(2)" }
-  - { f: "--direct",            t: "ssh|direct",             d: "ssh",        x: "remote data plane: ssh stream or direct TCP with AES-256-GCM" }
+  - { f: "--fast",              t: bool,                     d: "false",      x: "request server-side fast GET unless -V is set" }
+  - { f: "--direct",            t: "ssh|direct",             d: "ssh",        x: "prefer ssh or encrypted direct TCP with SSH preflight fallback" }
   - { f: "--progress",          t: "auto|tui|inline|plain|off", d: "auto",      x: "choose the progress display" }
   - { f: "-q, --quiet",         t: bool,                     d: "false",      x: "suppress progress UI; errors only" }
   - { f: "--json",              t: bool,                     d: "false",      x: "emit NDJSON events and a terminal result; remain in foreground" }
@@ -58,12 +60,25 @@ data:
   skipped only after a full hash match.
 - **`-s`** — compare the existing file's BLAKE3 hash with the source prefix;
   append on a match, otherwise recopy.
-- **`-a`** — trust existing data: append if smaller, skip if equal size, reject
-  a larger destination. This local mode does not validate the existing prefix.
+- **`-a`** alone trusts the existing local file length, appends if smaller,
+  skips if equal and refuses a larger destination. Add `-V` to verify the
+  full result, including an equal-length destination.
 
-Remote resume and append validate the existing prefix by hash. Remote
-`--append` rejects a mismatched or oversized destination.
+Remote resume and append compare the prefix by hash. A mismatched or oversized
+remote destination fails `--append`. Resumes prepare a private result before
+publication and can require space for a second file. Existing SFTP entries
+cannot be replaced even with `-f`. An identical file may qualify for a verified skip.
 
+Multiple inputs mapping to the same output are rejected, including under
+`-f`. Use separate targets or merge disjoint trees with explicit `src/.`.
+See [name collisions](../docs/local-remote-semantics.md#name-collisions)
+for case and Unicode handling on local and remote volumes.
+`--sync` requires durable publication on the selected backend. Remote uploads
+combining `--sync` with `-V` or `-p` are rejected before writes.
+See [transfer backends](../docs/transfer-backends.md) for other limits.
+
+With `--json` each `--to` target has a zero-based index. Wait for the final
+`result` and check exit status even after a successful target or 100% progress.
 
 ## Source stars
 
@@ -80,6 +95,14 @@ No matches is an error before writes; exact existing paths and destinations
 remain literal. Only `*` is expanded. Fan-out resolves matches once, and move
 removes only that resolved source set after every target succeeds.
 
+
+## Local permissions
+
+For a locally copied Unix regular file, the source, any existing regular
+destination and the creation mask limit the initial mode. With `-p` the
+source's ordinary permissions and times are applied before publication.
+This can make a previously private target more widely readable. Copied files
+do not inherit setuid or setgid bits. See [local publication](../docs/local-remote-semantics.md).
 
 ## Destination paths
 

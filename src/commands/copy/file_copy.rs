@@ -1,5 +1,6 @@
 use crate::cli::{Commands, SparseMode, TestMode};
 use crate::core::error::BcmrError;
+use crate::core::io::FileFingerprint;
 
 use std::fs::File as StdFile;
 use std::path::Path;
@@ -9,88 +10,29 @@ use tempfile::TempPath;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
-use super::exec::ProgressCallback;
 use crate::core::cleanup::TempFileGuard;
-
-#[derive(Debug, Eq, PartialEq)]
-struct DestinationFingerprint {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    kind: u8,
-    readonly: bool,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    mode: u32,
-    #[cfg(unix)]
-    mtime_seconds: i64,
-    #[cfg(unix)]
-    mtime_nanoseconds: i64,
-    #[cfg(unix)]
-    ctime_seconds: i64,
-    #[cfg(unix)]
-    ctime_nanoseconds: i64,
-}
-
-impl DestinationFingerprint {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        let file_type = metadata.file_type();
-        let kind = if file_type.is_file() {
-            1
-        } else if file_type.is_dir() {
-            2
-        } else if file_type.is_symlink() {
-            3
-        } else {
-            4
-        };
-
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            kind,
-            readonly: metadata.permissions().readonly(),
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
-            #[cfg(unix)]
-            mode: metadata.mode(),
-            #[cfg(unix)]
-            mtime_seconds: metadata.mtime(),
-            #[cfg(unix)]
-            mtime_nanoseconds: metadata.mtime_nsec(),
-            #[cfg(unix)]
-            ctime_seconds: metadata.ctime(),
-            #[cfg(unix)]
-            ctime_nanoseconds: metadata.ctime_nsec(),
-        }
-    }
-}
+use crate::ui::runner::ProgressHandle;
 
 #[derive(Debug)]
 struct DestinationTargetObservation {
     identity: same_file::Handle,
-    fingerprint: DestinationFingerprint,
+    fingerprint: FileFingerprint,
     link_count: Option<u64>,
 }
 
 #[derive(Debug)]
 pub(crate) struct DestinationObservation {
-    entry: Option<DestinationFingerprint>,
+    entry: Option<FileFingerprint>,
     target: Option<DestinationTargetObservation>,
     observe_target: bool,
+    #[cfg(windows)]
+    entry_identity: Option<same_file::Handle>,
 }
 
 impl DestinationObservation {
     fn capture(path: &Path, observe_target: bool) -> Result<Self, BcmrError> {
         let entry = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => Some(DestinationFingerprint::from_metadata(&metadata)),
+            Ok(metadata) => Some(FileFingerprint::from_metadata(&metadata)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(BcmrError::Io(error)),
         };
@@ -102,7 +44,7 @@ impl DestinationObservation {
             match open_destination_for_observation(path) {
                 Ok(file) => {
                     let metadata = file.metadata()?;
-                    let fingerprint = DestinationFingerprint::from_metadata(&metadata);
+                    let fingerprint = FileFingerprint::from_metadata(&metadata);
                     if entry.as_ref() != Some(&fingerprint) {
                         return Err(BcmrError::DestinationChanged(path.to_path_buf()));
                     }
@@ -120,15 +62,52 @@ impl DestinationObservation {
         } else {
             None
         };
+        #[cfg(windows)]
+        let entry_identity = entry
+            .as_ref()
+            .map(|_| crate::core::move_file::entry_handle(path))
+            .transpose()?;
         Ok(Self {
             entry,
             target,
             observe_target,
+            #[cfg(windows)]
+            entry_identity,
         })
     }
 
-    fn matches_path(&self, path: &Path) -> Result<bool, BcmrError> {
+    pub(crate) fn capture_for_replacement(path: &Path) -> Result<Option<Self>, BcmrError> {
+        let observed = Self::capture(path, false)?;
+        Ok(observed.entry.is_some().then_some(observed))
+    }
+
+    pub(crate) fn matches_path(&self, path: &Path) -> Result<bool, BcmrError> {
+        self.matches_for_commit(path, false)
+    }
+
+    fn matches_for_commit(&self, path: &Path, _force: bool) -> Result<bool, BcmrError> {
         let current = Self::capture(path, self.observe_target)?;
+        #[cfg(windows)]
+        if self.entry_identity != current.entry_identity {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if _force {
+            // A new alias changes ctime and the link count, but force can
+            // still replace the same observed name without touching its alias.
+            if let (Some(old), Some(new)) = (&self.target, &current.target) {
+                let a = &old.fingerprint;
+                let b = &new.fingerprint;
+                if old.identity == new.identity
+                    && old.link_count < new.link_count
+                    && a.len == b.len
+                    && a.mode == b.mode
+                    && a.modified == b.modified
+                {
+                    return Ok(true);
+                }
+            }
+        }
         if self.entry != current.entry {
             return Ok(false);
         }
@@ -147,7 +126,7 @@ impl DestinationObservation {
         let Some(expected) = self.target.as_ref() else {
             return Ok(false);
         };
-        let fingerprint = DestinationFingerprint::from_metadata(&file.metadata()?);
+        let fingerprint = FileFingerprint::from_metadata(&file.metadata()?);
         let link_count = file_link_count(file)?;
         let identity = same_file::Handle::from_file(file.try_clone()?)?;
         Ok(expected.identity == identity
@@ -182,21 +161,7 @@ fn file_link_count(file: &StdFile) -> Result<Option<u64>, BcmrError> {
 
 #[cfg(windows)]
 fn file_link_count(file: &StdFile) -> Result<Option<u64>, BcmrError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-
-    let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-    let result = unsafe {
-        GetFileInformationByHandle(file.as_raw_handle() as HANDLE, information.as_mut_ptr())
-    };
-    if result == 0 {
-        return Err(BcmrError::Io(std::io::Error::last_os_error()));
-    }
-    let information = unsafe { information.assume_init() };
-    Ok(Some(information.nNumberOfLinks as u64))
+    Ok(Some(crate::core::io::windows_link_count(file)?))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -296,7 +261,11 @@ fn has_multiple_hard_links(_path: &Path, _metadata: &std::fs::Metadata) -> Resul
 
 pub(crate) enum CommitPolicy {
     NoClobber,
-    ReplaceObserved(Arc<DestinationObservation>),
+    ReplaceObserved {
+        destination: Arc<DestinationObservation>,
+        force: bool,
+    },
+    #[cfg(any(test, feature = "test-support"))]
     ReplaceAny,
 }
 
@@ -520,7 +489,7 @@ fn hash_path(hasher: &mut blake3::Hasher, path: &Path) {
 }
 
 pub(crate) struct AtomicStaging {
-    file: Option<StdFile>,
+    file: Option<Arc<StdFile>>,
     path: TempPath,
     guard: TempFileGuard,
 }
@@ -530,7 +499,7 @@ impl AtomicStaging {
         self.path.as_ref()
     }
 
-    fn try_clone_file(&self) -> Result<StdFile, BcmrError> {
+    pub(crate) fn try_clone_file(&self) -> Result<StdFile, BcmrError> {
         self.file
             .as_ref()
             .ok_or_else(|| {
@@ -540,12 +509,47 @@ impl AtomicStaging {
             .map_err(BcmrError::Io)
     }
 
+    pub(crate) fn validate_stage(&mut self) -> Result<(), BcmrError> {
+        #[cfg(not(windows))]
+        let file = self.file.as_ref().ok_or_else(|| {
+            BcmrError::InvalidInput("atomic staging lost its retained file handle".into())
+        })?;
+        let entry = match self.path().symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.relinquish_cleanup();
+                return Err(error.into());
+            }
+        };
+        #[cfg(unix)]
+        let matches = {
+            use std::os::unix::fs::MetadataExt;
+            let held = file.metadata()?;
+            entry.is_file()
+                && entry.nlink() == 1
+                && held.dev() == entry.dev()
+                && held.ino() == entry.ino()
+        };
+        #[cfg(windows)]
+        let matches = entry.is_file() && self.guard.matches();
+        #[cfg(not(any(unix, windows)))]
+        let matches = entry.is_file()
+            && same_file::Handle::from_file(file.try_clone()?)?
+                == same_file::Handle::from_path(self.path())?;
+        if !matches {
+            self.relinquish_cleanup();
+            return Err(BcmrError::DestinationChanged(self.path().to_owned()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit(
-        self,
+        mut self,
         dst: &Path,
         policy: &CommitPolicy,
         preserved_readonly: Option<bool>,
     ) -> Result<(), BcmrError> {
+        self.validate_stage()?;
         let AtomicStaging {
             file,
             path,
@@ -554,8 +558,8 @@ impl AtomicStaging {
         // Windows cannot reliably rename a file while arbitrary handles remain
         // open.  Close the retained create-new handle before persisting.
         drop(file);
-        if let CommitPolicy::ReplaceObserved(observed) = policy {
-            if !observed.matches_path(dst)? {
+        if let CommitPolicy::ReplaceObserved { destination, force } = policy {
+            if !destination.matches_for_commit(dst, *force)? {
                 return Err(BcmrError::DestinationChanged(dst.to_path_buf()));
             }
         }
@@ -589,7 +593,9 @@ impl AtomicStaging {
         #[cfg(not(windows))]
         let persisted = match policy {
             CommitPolicy::NoClobber => path.persist_noclobber(dst),
-            CommitPolicy::ReplaceObserved(_) | CommitPolicy::ReplaceAny => path.persist(dst),
+            CommitPolicy::ReplaceObserved { .. } => path.persist(dst),
+            #[cfg(any(test, feature = "test-support"))]
+            CommitPolicy::ReplaceAny => path.persist(dst),
         };
         #[cfg(not(windows))]
         match persisted {
@@ -609,7 +615,6 @@ impl AtomicStaging {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn relinquish_cleanup(&mut self) {
         self.guard.disarm();
         self.path.disable_cleanup(true);
@@ -665,15 +670,26 @@ impl AtomicStaging {
         operation: F,
     ) -> Result<(Self, bool), BcmrError>
     where
-        F: FnOnce(&Path) -> std::io::Result<()>,
+        F: FnOnce(&Path, &std::fs::Permissions) -> std::io::Result<StdFile>,
     {
-        // clonefile requires an absent destination.  Close the original
-        // reservation before unlinking it so finalize never carries a stale
-        // live handle into the final rename.
+        let _creation = crate::core::cleanup::begin_staging()?;
+        let permissions = self
+            .file
+            .as_ref()
+            .expect("retained stage")
+            .metadata()?
+            .permissions();
+        // clonefile requires an absent path. Never unlink a replacement,
+        // and rebind cleanup to the new inode on either successful path.
+        self.guard.remove()?;
         drop(self.file.take());
-        std::fs::remove_file(self.path())?;
-        match operation(self.path()) {
-            Ok(()) => Ok((self, true)),
+        match operation(self.path(), &permissions) {
+            Ok(cloned) => {
+                let file = Arc::new(cloned);
+                self.guard = TempFileGuard::for_file(self.path(), &file)?;
+                self.file = Some(file);
+                Ok((self, true))
+            }
             Err(error) if fail_on_error => {
                 // macOS clonefile creates the destination atomically.  On
                 // failure, an EEXIST path may belong to a competing creator.
@@ -682,8 +698,10 @@ impl AtomicStaging {
                     "Reflink failed (forced): {error}"
                 )))
             }
-            Err(_) => match create_new_stage_file(self.path()) {
+            Err(_) => match create_new_stage_file(self.path(), &permissions) {
                 Ok(file) => {
+                    let file = Arc::new(file);
+                    self.guard = TempFileGuard::for_file(self.path(), &file)?;
                     self.file = Some(file);
                     Ok((self, false))
                 }
@@ -697,23 +715,34 @@ impl AtomicStaging {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn create_new_stage_file(path: &Path) -> std::io::Result<std::fs::File> {
+fn create_new_stage_file(
+    path: &Path,
+    _permissions: &std::fs::Permissions,
+) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o666);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(_permissions.mode() & 0o777);
     }
     options.open(path)
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn reset_copy_file_range_stage_for_fallback(file: &std::fs::File) -> std::io::Result<()> {
-    file.set_len(0)
+    use std::io::Seek;
+    file.set_len(0)?;
+    // Cloned descriptors share the offset left by a partial copy_file_range.
+    (&*file).rewind()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn create_staging(dst: &Path) -> Result<AtomicStaging, BcmrError> {
+    create_staging_with_mode(dst, 0o666)
+}
+
+fn create_staging_with_mode(dst: &Path, _mode: u32) -> Result<AtomicStaging, BcmrError> {
     let parent = destination_parent(dst);
     let mut builder = tempfile::Builder::new();
     // Keep this prefix short: a legal 255-byte final name still needs room
@@ -722,13 +751,17 @@ pub(crate) fn create_staging(dst: &Path) -> Result<AtomicStaging, BcmrError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // tempfile defaults to 0600.  Local copy historically creates files as
-        // 0666 filtered by umask, so preserve that ordinary-copy behavior.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        // Let the kernel apply the active umask, without changing the process
+        // mask or making private bytes readable between creation and chmod.
+        builder.permissions(std::fs::Permissions::from_mode(_mode & 0o777));
     }
+    let _creation = crate::core::cleanup::begin_staging()?;
     let file = builder.tempfile_in(parent)?;
-    let (file, path) = file.into_parts();
-    let guard = TempFileGuard::new(path.to_path_buf());
+    let (file, mut path) = file.into_parts();
+    // TempPath's unguarded drop would remove a replacement on cancellation.
+    path.disable_cleanup(true);
+    let file = Arc::new(file);
+    let guard = TempFileGuard::for_file(&path, &file)?;
     Ok(AtomicStaging {
         file: Some(file),
         path,
@@ -742,6 +775,9 @@ async fn seed_staging_prefix(
     start_offset: u64,
     observed: Arc<DestinationObservation>,
 ) -> Result<(), BcmrError> {
+    if start_offset == 0 {
+        return Ok(());
+    }
     let dst = dst.to_path_buf();
     let mut stage_file = staging.try_clone_file()?;
     tokio::task::spawn_blocking(move || {
@@ -749,10 +785,6 @@ async fn seed_staging_prefix(
 
         stage_file.set_len(0)?;
         stage_file.seek(SeekFrom::Start(0))?;
-        if start_offset == 0 {
-            return Ok(());
-        }
-
         let mut source = open_destination_for_observation(&dst)?;
         if !observed.matches_file(&source)? {
             return Err(BcmrError::DestinationChanged(dst));
@@ -760,7 +792,8 @@ async fn seed_staging_prefix(
         source.seek(SeekFrom::Start(0))?;
 
         let mut remaining = start_offset;
-        let mut buffer = vec![0u8; crate::core::session::COPY_BLOCK_SIZE as usize];
+        let mut buffer =
+            vec![0u8; start_offset.min(crate::core::session::COPY_BLOCK_SIZE) as usize];
         while remaining > 0 {
             let read_limit = remaining.min(buffer.len() as u64) as usize;
             let read = source.read(&mut buffer[..read_limit])?;
@@ -816,8 +849,22 @@ fn inject_destination_fifo(_dst: &Path) -> Result<(), BcmrError> {
 }
 
 #[cfg(feature = "test-support")]
-fn inject_destination_hardlink(dst: &Path) -> Result<(), BcmrError> {
-    std::fs::hard_link(dst, dst.with_extension("bcmr-test-hardlink"))?;
+pub(crate) fn inject_destination_change(dst: &Path, mode: &TestMode) -> Result<(), BcmrError> {
+    match mode {
+        TestMode::CreateDestinationBeforeFinalize => {
+            use std::io::Write;
+            let mut competitor = StdFile::create_new(dst)?;
+            competitor.write_all(b"racing destination must survive")?;
+            competitor.sync_data()?;
+        }
+        TestMode::ReplaceDestinationBeforeFinalize => {
+            inject_destination_replacement(dst, b"external replacement must survive")?;
+        }
+        TestMode::CreateDestinationHardlinkBeforeFinalize => {
+            std::fs::hard_link(dst, dst.with_extension("bcmr-test-hardlink"))?;
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -825,10 +872,12 @@ fn inject_destination_hardlink(dst: &Path) -> Result<(), BcmrError> {
 fn try_linux_reflink(
     src: &Path,
     staging: AtomicStaging,
-    file_size: u64,
+    expected: &std::fs::Metadata,
     fail_on_error: bool,
 ) -> Result<(AtomicStaging, bool), BcmrError> {
-    let src_file = StdFile::open(src)?;
+    let (src_file, metadata) = crate::core::io::open_regular_source(src)?;
+    validate_source_metadata(src, expected, &metadata)?;
+    let file_size = expected.len();
     staging.try_reflink_retained(file_size, fail_on_error, |dst_file| {
         let length = std::num::NonZeroU64::new(file_size)
             .expect("empty files return before invoking the reflink backend");
@@ -836,11 +885,50 @@ fn try_linux_reflink(
     })
 }
 
+/// clonefile inherits source permissions without applying the caller's umask.
+/// When these permissions would be too broad, restrict the clone in a private
+/// directory before moving it to the reserved staging name.
+#[cfg(target_os = "macos")]
+fn macos_clone_with_mode(
+    src: &Path,
+    dst: &Path,
+    source_mode: u32,
+    permissions: &std::fs::Permissions,
+) -> std::io::Result<StdFile> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = permissions.mode() & 0o777;
+    if source_mode == mode {
+        reflink_copy::reflink(src, dst)?;
+        return open_destination_for_observation(dst);
+    }
+    let mut transaction = tempfile::Builder::new()
+        .prefix(".bcmr.clone.")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(destination_parent(dst))?;
+    transaction.disable_cleanup(true);
+    let result = (|| {
+        let path = transaction.path().join("payload");
+        reflink_copy::reflink(src, &path)?;
+        let file = Arc::new(open_destination_for_observation(&path)?);
+        let mut guard = TempFileGuard::for_file(&path, &file)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        if !guard.matches() {
+            return Err(std::io::Error::other("clone changed before staging"));
+        }
+        crate::core::move_file::rename_no_replace(&path, dst)?;
+        guard.disarm();
+        file.try_clone()
+    })();
+    // Never recursively delete anything another writer may have added.
+    let _ = std::fs::remove_dir(transaction.path());
+    result
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn try_atomic_reflink(
     src: &Path,
     staging: AtomicStaging,
-    file_size: u64,
+    source_metadata: &std::fs::Metadata,
     try_reflink: bool,
     fail_on_error: bool,
     sparse_mode: &SparseMode,
@@ -854,20 +942,26 @@ async fn try_atomic_reflink(
         return Ok((staging, false));
     }
 
+    let file_size = source_metadata.len();
     #[cfg(target_os = "linux")]
     let (staging, reflinked) = {
         let src = src.to_path_buf();
+        let expected = source_metadata.clone();
         tokio::task::spawn_blocking(move || {
-            try_linux_reflink(&src, staging, file_size, fail_on_error)
+            try_linux_reflink(&src, staging, &expected, fail_on_error)
         })
         .await??
     };
 
     #[cfg(target_os = "macos")]
     let (staging, reflinked) = {
+        use std::os::unix::fs::PermissionsExt;
         let src = src.to_path_buf();
+        let source_mode = source_metadata.permissions().mode() & 0o7777;
         tokio::task::spawn_blocking(move || {
-            staging.try_reflink_create_new(fail_on_error, |dst| reflink_copy::reflink(&src, dst))
+            staging.try_reflink_create_new(fail_on_error, |dst, permissions| {
+                macos_clone_with_mode(&src, dst, source_mode, permissions)
+            })
         })
         .await??
     };
@@ -882,7 +976,7 @@ async fn try_atomic_reflink(
 async fn try_atomic_reflink(
     _src: &Path,
     staging: AtomicStaging,
-    _file_size: u64,
+    _source_metadata: &std::fs::Metadata,
     try_reflink: bool,
     fail_on_error: bool,
     _sparse_mode: &SparseMode,
@@ -948,26 +1042,23 @@ where
 #[cfg(target_os = "linux")]
 async fn try_copy_file_range<F>(
     src: &Path,
-    dst: &Path,
-    file_size: u64,
+    dst_file: StdFile,
+    expected: &std::fs::Metadata,
     callback: &F,
 ) -> Option<Result<(), BcmrError>>
 where
     F: Fn(u64) + Send + Sync + Clone + 'static,
 {
     let src = src.to_path_buf();
-    let dst = dst.to_path_buf();
-
+    let file_size = expected.len();
+    let expected = expected.clone();
     let task = tokio::task::spawn_blocking(move || {
         use std::os::unix::io::AsRawFd;
 
-        let src_file = std::fs::File::open(src).ok()?;
-        let dst_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dst)
-            .ok()?;
+        let (src_file, metadata) = crate::core::io::open_regular_source(&src).ok()?;
+        if let Err(error) = validate_source_metadata(&src, &expected, &metadata) {
+            return Some(Err(error));
+        }
         let src_fd = src_file.as_raw_fd();
         let dst_fd = dst_file.as_raw_fd();
 
@@ -1019,20 +1110,26 @@ where
 }
 
 #[cfg(unix)]
-pub(super) fn copy_xattrs(src: &Path, dst: &Path) -> std::result::Result<(), BcmrError> {
+pub(super) fn copy_xattrs(
+    src: &Path,
+    set: impl Fn(&std::ffi::OsStr, &[u8]) -> std::io::Result<()>,
+) -> std::result::Result<(), BcmrError> {
     let names = match xattr::list(src) {
         Ok(n) => n,
         Err(e) if is_unsupported(&e) => return Ok(()),
         Err(e) => return Err(BcmrError::Io(e)),
     };
     for name in names {
+        if !crate::core::atomic_file::should_preserve_existing_xattr(&name) {
+            continue;
+        }
         let value = match xattr::get(src, &name) {
             Ok(Some(v)) => v,
             Ok(None) => continue,
             Err(e) if is_unsupported(&e) => continue,
             Err(_) => continue,
         };
-        let _ = xattr::set(dst, &name, &value);
+        let _ = set(&name, &value);
     }
     Ok(())
 }
@@ -1057,7 +1154,9 @@ impl CopyFileOptions {
             transfer: crate::core::remote::TransferOptions {
                 force: cli.is_force(),
                 preserve: cli.is_preserve(),
-                verify: cli.is_verify(),
+                // A size-only prefix is never enough evidence to delete a move source.
+                verify: cli.is_verify()
+                    || (cli.is_append() && matches!(cli, Commands::Move { .. })),
                 resume: cli.is_resume(),
                 strict: cli.is_strict(),
                 append: cli.is_append(),
@@ -1126,41 +1225,50 @@ fn resolve_sparse_mode(arg: &Option<String>) -> SparseMode {
     }
 }
 
-fn revalidate_source_snapshot(src: &Path, expected_len: u64) -> Result<(), BcmrError> {
-    let current_len = src.metadata()?.len();
-    if current_len < expected_len {
+pub(crate) fn revalidate_source_snapshot(
+    src: &Path,
+    expected: &std::fs::Metadata,
+) -> Result<(), BcmrError> {
+    let current = match src.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BcmrError::SourceChanged(src.to_path_buf()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    validate_source_metadata(src, expected, &current)
+}
+
+fn validate_source_metadata(
+    src: &Path,
+    expected: &std::fs::Metadata,
+    current: &std::fs::Metadata,
+) -> Result<(), BcmrError> {
+    if current.len() < expected.len() {
         return Err(BcmrError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            format!("source ended at {current_len} bytes; snapshot was {expected_len} bytes"),
+            format!(
+                "source ended at {} bytes; snapshot was {} bytes",
+                current.len(),
+                expected.len()
+            ),
         )));
     }
-    if current_len > expected_len {
-        return Err(BcmrError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("source grew to {current_len} bytes; snapshot was {expected_len} bytes"),
-        )));
+    if !current.is_file()
+        || FileFingerprint::from_metadata(current) != FileFingerprint::from_metadata(expected)
+    {
+        return Err(BcmrError::SourceChanged(src.to_path_buf()));
     }
     Ok(())
 }
 
-type FinalizeCtx<'a> = super::super::copy_strategies::FinalizeParams<'a>;
-
-async fn run_finalize(
-    ctx: FinalizeCtx<'_>,
-    dst_file: fs::File,
-) -> std::result::Result<(), BcmrError> {
-    super::super::copy_strategies::finalize(dst_file, ctx).await
-}
-
-pub(super) async fn copy_file<F>(
+pub(super) async fn copy_file(
     src: &Path,
     dst: &Path,
     opts: CopyFileOptions,
-    callback: &ProgressCallback<F>,
-) -> std::result::Result<(), BcmrError>
-where
-    F: Fn(u64) + Send + Sync + Clone + 'static,
-{
+    progress: &ProgressHandle,
+    approval: Option<&super::OverwriteApproval>,
+) -> Result<(), BcmrError> {
     let (try_reflink, fail_on_error) = opts.effective_reflink_mode()?;
     let CopyFileOptions {
         transfer,
@@ -1177,11 +1285,7 @@ where
             | TestMode::TruncateSourceAfterSnapshotSpeedLimit
     );
     #[cfg(feature = "test-support")]
-    let create_destination_before_finalize =
-        matches!(test_mode, TestMode::CreateDestinationBeforeFinalize);
-    #[cfg(feature = "test-support")]
-    let replace_destination_before_finalize =
-        matches!(test_mode, TestMode::ReplaceDestinationBeforeFinalize);
+    let finalize_mode = test_mode.clone();
     #[cfg(feature = "test-support")]
     let replace_destination_after_resume_resolution =
         matches!(test_mode, TestMode::ReplaceDestinationAfterResumeResolution);
@@ -1191,10 +1295,12 @@ where
         TestMode::ReplaceDestinationWithFifoAfterObservation
     );
     #[cfg(feature = "test-support")]
-    let create_destination_hardlink_before_finalize =
-        matches!(test_mode, TestMode::CreateDestinationHardlinkBeforeFinalize);
+    let corrupt_before_verify = matches!(test_mode, TestMode::CorruptBeforeFinalize);
+    #[cfg(feature = "test-support")]
+    let try_reflink = try_reflink && !corrupt_before_verify;
     #[cfg(feature = "test-support")]
     let test_mode = match test_mode {
+        TestMode::CorruptBeforeFinalize => TestMode::None,
         TestMode::TruncateSourceAfterSnapshot => TestMode::None,
         TestMode::TruncateSourceAfterSnapshotDelay => TestMode::Delay(0),
         TestMode::TruncateSourceAfterSnapshotSpeedLimit => TestMode::SpeedLimit(u64::MAX),
@@ -1220,38 +1326,36 @@ where
 
     let source_metadata = src.metadata()?;
     let file_size = source_metadata.len();
-    let source_times = preserve.then(|| {
-        (
-            filetime::FileTime::from_last_access_time(&source_metadata),
-            filetime::FileTime::from_last_modification_time(&source_metadata),
-        )
-    });
+    if !source_metadata.is_file() {
+        return Err(BcmrError::SourceChanged(src.to_path_buf()));
+    }
     #[cfg(feature = "test-support")]
     if truncate_source_after_snapshot {
         let truncated = fs::OpenOptions::new().write(true).open(src).await?;
         truncated.set_len(file_size.saturating_sub(1)).await?;
         drop(truncated);
     }
-    let file_name = src
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    (*callback.on_new_file)(&file_name, file_size);
+    let report = progress.file_progress(src, file_size);
+    let callback = {
+        let report = report.clone();
+        move |bytes| report.advance(bytes, false)
+    };
 
     let sparse_mode = resolve_sparse_mode(sparse_arg);
 
     let parent = destination_parent(dst);
-    if !parent.exists() {
-        fs::create_dir_all(parent).await?;
+    if !parent.try_exists()? {
+        if sync {
+            crate::core::io::create_dir_all_durable_async(parent).await?;
+        } else {
+            fs::create_dir_all(parent).await?;
+        }
     }
 
     let _writer_lock = DestinationWriterLock::acquire(dst).await?;
     let direct_mode = resume || append || strict;
     let entry_metadata = destination_entry_metadata(dst)?;
-    let initial_entry = entry_metadata
-        .as_ref()
-        .map(DestinationFingerprint::from_metadata);
+    let initial_entry = entry_metadata.as_ref().map(FileFingerprint::from_metadata);
     let force_direct_fresh = if direct_mode {
         validate_direct_destination(dst, entry_metadata.as_ref(), replace_existing)?
     } else {
@@ -1259,6 +1363,9 @@ where
     };
     let observe_target = direct_mode && entry_metadata.as_ref().is_some_and(|m| m.is_file());
     let observed_destination = Arc::new(DestinationObservation::capture(dst, observe_target)?);
+    if let Some(approval) = approval {
+        approval.check(dst)?;
+    }
     if initial_entry != observed_destination.entry {
         return Err(BcmrError::DestinationChanged(dst.to_path_buf()));
     }
@@ -1271,14 +1378,16 @@ where
             dst.display()
         )));
     }
-    let commit_policy = if replace_existing {
-        CommitPolicy::ReplaceAny
-    } else if direct_mode && entry_metadata.is_some() {
-        CommitPolicy::ReplaceObserved(Arc::clone(&observed_destination))
+    // Force authorizes replacing the selected entry. A new occupant of a
+    // previously absent name must still win an atomic no-clobber commit.
+    let commit_policy = if (replace_existing || direct_mode) && entry_metadata.is_some() {
+        CommitPolicy::ReplaceObserved {
+            destination: Arc::clone(&observed_destination),
+            force: replace_existing,
+        }
     } else {
         CommitPolicy::NoClobber
     };
-    let corrupt_before_verify = matches!(test_mode, TestMode::CorruptBeforeFinalize);
     #[cfg(feature = "test-support")]
     if replace_destination_with_fifo_after_observation {
         inject_destination_fifo(dst)?;
@@ -1317,11 +1426,23 @@ where
         if replace_destination_after_resume_resolution {
             inject_destination_replacement(dst, b"post-resolution replacement must survive")?;
         }
-        revalidate_source_snapshot(src, file_size)?;
+        revalidate_source_snapshot(src, &source_metadata)?;
         Some(state)
     } else {
         None
     };
+
+    if preserve {
+        if let Some(state) = direct_resume_state
+            .as_mut()
+            .filter(|state| state.already_complete)
+        {
+            // A content match does not satisfy -p. Preserve metadata on a
+            // fresh private stage, without changing the selected file in place.
+            state.already_complete = false;
+            state.start_offset = file_size;
+        }
+    }
 
     if direct_resume_state
         .as_ref()
@@ -1333,6 +1454,20 @@ where
         let confirmed_destination = observed_destination
             .try_clone_target_file()?
             .ok_or_else(|| BcmrError::DestinationChanged(dst.to_path_buf()))?;
+        if append && verify && !strict {
+            let _verification = report.verifying();
+            super::exec::verify_copy(src, dst, confirmed_destination.try_clone()?, None).await?;
+        }
+        #[cfg(unix)]
+        if sync {
+            let directory = StdFile::open(parent)?;
+            let confirmed = confirmed_destination.try_clone()?;
+            tokio::task::spawn_blocking(move || {
+                crate::core::io::durable_sync(&confirmed)?;
+                crate::core::io::durable_sync_directory_handle_strict(&directory)
+            })
+            .await??;
+        }
         let confirmed = crate::core::resume::resolve_observed_file(
             crate::core::resume::ObservedResumeRequest {
                 src,
@@ -1346,53 +1481,61 @@ where
             &defer_resume_progress,
         )
         .await?;
-        revalidate_source_snapshot(src, file_size)?;
+        revalidate_source_snapshot(src, &source_metadata)?;
         if !confirmed.already_complete || !observed_destination.matches_path(dst)? {
             return Err(BcmrError::DestinationChanged(dst.to_path_buf()));
         }
-        (callback.callback)(file_size);
+        report.advance(file_size, true);
         crate::core::session::Session::remove(src, dst);
         return Ok(());
     }
 
-    let stage = create_staging(dst)?;
-    let write_target = stage.path().to_path_buf();
-    let mut staging = Some(stage);
-
-    let reflinked = if let Some(stage) = staging.take() {
-        let (stage, reflinked) = try_atomic_reflink(
-            src,
-            stage,
-            file_size,
-            try_reflink,
-            fail_on_error,
-            &sparse_mode,
-            &callback.callback,
-        )
-        .await?;
-        staging = Some(stage);
-        reflinked
-    } else {
-        false
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let previous = entry_metadata
+            .as_ref()
+            .filter(|m| m.is_file())
+            .map_or(0o777, |m| m.permissions().mode());
+        source_metadata.permissions().mode() & previous & 0o777
     };
-
-    if reflinked {
-        (callback.on_reflink)();
-        let ctx = FinalizeCtx {
-            write_target: &write_target,
+    #[cfg(not(unix))]
+    let mode = 0;
+    let (staging, reflinked) = try_atomic_reflink(
+        src,
+        create_staging_with_mode(dst, mode)?,
+        &source_metadata,
+        try_reflink,
+        fail_on_error,
+        &sparse_mode,
+        &callback,
+    )
+    .await?;
+    let snapshot = &source_metadata;
+    let file_progress = &report;
+    let finalize = |dst_file, staging, inline_src_hash| async move {
+        #[cfg(feature = "test-support")]
+        inject_destination_change(dst, &finalize_mode)?;
+        let params = super::super::copy_strategies::FinalizeParams {
+            progress: Some(file_progress),
             dst,
             src,
-            expected_file_size: file_size,
-            staging: staging.take(),
+            source_metadata: snapshot,
+            staging: Some(staging),
             commit_policy: &commit_policy,
             sync,
             preserve,
-            source_times,
             verify,
-            inline_src_hash: None,
+            inline_src_hash,
+            #[cfg(feature = "test-support")]
             corrupt_before_verify,
         };
-        return run_finalize(ctx, fs::File::open(&write_target).await?).await;
+        super::super::copy_strategies::finalize(dst_file, params).await
+    };
+    if reflinked {
+        progress.inc_reflink(file_size);
+        let dst_file = File::from_std(staging.try_clone_file()?);
+        return finalize(dst_file, staging, None).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -1401,23 +1544,11 @@ where
         && matches!(test_mode, TestMode::None)
         && matches!(sparse_mode, SparseMode::Never)
     {
-        match try_copy_file_range(src, &write_target, file_size, &callback.callback).await {
+        let target = staging.try_clone_file()?;
+        match try_copy_file_range(src, target, &source_metadata, &callback).await {
             Some(Ok(())) => {
-                let ctx = FinalizeCtx {
-                    write_target: &write_target,
-                    dst,
-                    src,
-                    expected_file_size: file_size,
-                    staging: staging.take(),
-                    commit_policy: &commit_policy,
-                    sync,
-                    preserve,
-                    source_times,
-                    verify,
-                    inline_src_hash: None,
-                    corrupt_before_verify,
-                };
-                return run_finalize(ctx, fs::File::open(&write_target).await?).await;
+                let dst_file = File::from_std(staging.try_clone_file()?);
+                return finalize(dst_file, staging, None).await;
             }
             Some(Err(e)) => return Err(e),
             None => {}
@@ -1445,35 +1576,50 @@ where
     let _truncate_tail = resume_state.truncate_tail;
     seed_staging_prefix(
         dst,
-        staging
-            .as_ref()
-            .expect("every local transfer owns an atomic stage"),
+        &staging,
         start_offset,
         Arc::clone(&observed_destination),
     )
     .await?;
     if start_offset > 0 {
-        (callback.callback)(start_offset);
+        report.advance(start_offset, true);
     }
     let expected_remaining = file_size.checked_sub(start_offset).ok_or_else(|| {
         BcmrError::InvalidInput("resume offset exceeds the source size snapshot".into())
     })?;
 
-    let mut file_flags = fs::OpenOptions::new();
-    file_flags.write(true);
-
-    let mut src_file = File::open(src).await?;
-    let mut dst_file = file_flags.open(&write_target).await?;
+    let source = src.to_path_buf();
+    let expected = source_metadata.clone();
+    let open_source = move || {
+        let (file, metadata) = crate::core::io::open_regular_source(&source)?;
+        validate_source_metadata(&source, &expected, &metadata)?;
+        Ok::<_, BcmrError>((file, metadata))
+    };
+    let target = staging.try_clone_file()?;
+    if matches!(test_mode, TestMode::None) {
+        let params = super::super::copy_strategies::StreamingCopyParams {
+            sparse_mode,
+            start_offset,
+            expected_remaining,
+            need_src_hash: verify,
+        };
+        let (file, hash) = tokio::task::spawn_blocking(move || {
+            let (source, metadata) = open_source()?;
+            super::super::copy_strategies::streaming_copy(
+                source, target, &metadata, params, callback,
+            )
+        })
+        .await??;
+        return finalize(File::from_std(file), staging, hash).await;
+    }
+    let (opened, _) = tokio::task::spawn_blocking(open_source).await??;
+    let mut src_file = File::from_std(opened);
+    let mut dst_file = File::from_std(target);
 
     if start_offset > 0 {
         src_file.seek(SeekFrom::Start(start_offset)).await?;
         dst_file.seek(SeekFrom::Start(start_offset)).await?;
     }
-
-    // A final-key session may prove only bytes in the final destination.
-    // Private stage progress cannot safely extend that proof because the stage
-    // is discarded on failure.
-    let mut session: Option<crate::core::session::Session> = None;
 
     let inline_src_hash = match test_mode {
         TestMode::Delay(ms) => {
@@ -1495,7 +1641,7 @@ where
                 remaining -= n as u64;
                 crate::core::bandwidth::acquire(n).await;
                 dst_file.write_all(&buffer[..n]).await?;
-                (callback.callback)(n as u64);
+                callback(n as u64);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
             None
@@ -1527,26 +1673,11 @@ where
                     tokio::time::sleep(target - elapsed).await;
                     start_time = Instant::now();
                 }
-                (callback.callback)(n as u64);
+                callback(n as u64);
             }
             None
         }
-        TestMode::None | TestMode::CorruptBeforeFinalize => {
-            let need_src_hash = verify || session.is_some();
-            super::super::copy_strategies::streaming_copy(
-                &mut src_file,
-                &mut dst_file,
-                &mut session,
-                super::super::copy_strategies::StreamingCopyParams {
-                    sparse_mode: sparse_mode.clone(),
-                    start_offset,
-                    expected_remaining,
-                    need_src_hash,
-                },
-                &callback.callback,
-            )
-            .await?
-        }
+        TestMode::None => unreachable!("streaming copy completed before test mode dispatch"),
         #[cfg(feature = "test-support")]
         TestMode::TruncateSourceAfterStageWrite => {
             let mut buffer = vec![
@@ -1568,7 +1699,7 @@ where
                 remaining -= n as u64;
                 crate::core::bandwidth::acquire(n).await;
                 dst_file.write_all(&buffer[..n]).await?;
-                (callback.callback)(n as u64);
+                callback(n as u64);
 
                 if !injected {
                     let truncate_at = start_offset + n as u64;
@@ -1581,10 +1712,11 @@ where
             None
         }
         #[cfg(feature = "test-support")]
-        TestMode::TruncateSourceAfterSnapshot
+        TestMode::CorruptBeforeFinalize
+        | TestMode::TruncateSourceAfterSnapshot
         | TestMode::TruncateSourceAfterSnapshotDelay
         | TestMode::TruncateSourceAfterSnapshotSpeedLimit => {
-            unreachable!("truncate test modes are normalized before transfer")
+            unreachable!("fault injection modes are normalized before transfer")
         }
         #[cfg(feature = "test-support")]
         TestMode::CreateDestinationBeforeFinalize
@@ -1602,42 +1734,7 @@ where
         }
     };
 
-    #[cfg(feature = "test-support")]
-    if create_destination_before_finalize {
-        let mut competitor = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst)
-            .await?;
-        competitor
-            .write_all(b"racing destination must survive")
-            .await?;
-        competitor.sync_data().await?;
-    }
-    #[cfg(feature = "test-support")]
-    if replace_destination_before_finalize {
-        inject_destination_replacement(dst, b"external replacement must survive")?;
-    }
-    #[cfg(feature = "test-support")]
-    if create_destination_hardlink_before_finalize {
-        inject_destination_hardlink(dst)?;
-    }
-
-    let ctx = FinalizeCtx {
-        write_target: &write_target,
-        dst,
-        src,
-        expected_file_size: file_size,
-        staging: staging.take(),
-        commit_policy: &commit_policy,
-        sync,
-        preserve,
-        source_times,
-        verify,
-        inline_src_hash,
-        corrupt_before_verify,
-    };
-    run_finalize(ctx, dst_file).await
+    finalize(dst_file, staging, inline_src_hash).await
 }
 
 #[cfg(test)]
@@ -1730,6 +1827,34 @@ mod tests {
                 "tests must keep writer-lock artifacts under the external XDG data root"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_stage_is_neither_published_nor_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("destination");
+        let stage = create_staging(&dst).unwrap();
+        let name = stage.path().to_owned();
+        std::fs::rename(&name, dir.path().join("moved")).unwrap();
+        std::fs::write(&name, b"unrelated").unwrap();
+        assert!(matches!(
+            stage.commit(&dst, &CommitPolicy::NoClobber, None),
+            Err(BcmrError::DestinationChanged(_))
+        ));
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(&name).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn dropping_a_stage_without_committing_preserves_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = create_staging(&dir.path().join("destination")).unwrap();
+        let name = stage.path().to_owned();
+        std::fs::rename(&name, dir.path().join("saved")).unwrap();
+        std::fs::write(&name, b"not the stage").unwrap();
+        drop(stage);
+        assert_eq!(std::fs::read(name).unwrap(), b"not the stage");
     }
 
     #[test]
@@ -1997,7 +2122,8 @@ mod tests {
         let stage = create_staging(&final_path).unwrap();
         let stage_path = stage.path().to_path_buf();
 
-        let (stage, reflinked) = try_linux_reflink(&src, stage, 0, true).unwrap();
+        let (stage, reflinked) =
+            try_linux_reflink(&src, stage, &src.metadata().unwrap(), true).unwrap();
 
         assert!(reflinked);
         assert_eq!(stage.path(), stage_path);
@@ -2032,13 +2158,14 @@ mod tests {
         let stage_path = stage.path().to_path_buf();
 
         let (stage, reflinked) = stage
-            .try_reflink_create_new(false, |path| {
+            .try_reflink_create_new(false, |path, _| {
                 assert!(!path.exists(), "reflink must receive an absent path");
                 let mut cloned = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(path)?;
-                cloned.write_all(b"reflink result")
+                cloned.write_all(b"reflink result")?;
+                Ok(cloned)
             })
             .unwrap();
 
@@ -2059,7 +2186,7 @@ mod tests {
         let stage_path = stage.path().to_path_buf();
 
         let (stage, reflinked) = stage
-            .try_reflink_create_new(false, |path| {
+            .try_reflink_create_new(false, |path, _| {
                 assert_eq!(path, stage_path);
                 assert!(!path.exists(), "reflink must receive an absent path");
                 Err(std::io::Error::new(
@@ -2092,7 +2219,7 @@ mod tests {
         let final_path = dir.path().join("destination.bin");
         let stage = create_staging(&final_path).unwrap();
         let stage_path = stage.path().to_path_buf();
-        let mut stage_file = stage.file.as_ref().unwrap();
+        let mut stage_file = stage.file.as_deref().unwrap();
         stage_file
             .write_all(b"partial copy_file_range bytes")
             .unwrap();
@@ -2166,7 +2293,7 @@ mod tests {
         let stage_path = stage.path().to_path_buf();
         let sentinel = b"competing writer's bytes";
 
-        let result = stage.try_reflink_create_new(false, |path| {
+        let result = stage.try_reflink_create_new(false, |path, _| {
             assert!(!path.exists(), "reflink must receive an absent path");
             std::fs::write(path, sentinel)?;
             Err(std::io::Error::new(
@@ -2191,7 +2318,7 @@ mod tests {
         let stage_path = stage.path().to_path_buf();
         let sentinel = b"competing writer's bytes";
 
-        let result = stage.try_reflink_create_new(true, |path| {
+        let result = stage.try_reflink_create_new(true, |path, _| {
             assert!(!path.exists(), "reflink must receive an absent path");
             std::fs::write(path, sentinel)?;
             Err(std::io::Error::new(
@@ -2216,7 +2343,7 @@ mod tests {
         let stage = create_staging(&final_path).unwrap();
         let stage_path = stage.path().to_path_buf();
 
-        let result = stage.try_reflink_create_new(false, |path| {
+        let result = stage.try_reflink_create_new(false, |path, _| {
             assert!(!path.exists(), "reflink must receive an absent path");
             std::os::unix::fs::symlink(&sentinel_target, path)?;
             Err(std::io::Error::new(

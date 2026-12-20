@@ -1,11 +1,12 @@
 use crate::cli::Commands;
 use crate::core::error::BcmrError;
+use crate::ui::utils::terminal_path;
 
+use crate::ui::runner::ProgressHandle;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::fs;
 
-use super::exec::{preserve_attributes, ProgressCallback};
+use super::directories::{finish_directories, prepare_directory};
 use super::file_copy::{copy_file, CopyFileOptions};
 use super::overwrite::check_overwrite;
 use super::plan::{scan_sources, PlanEntry};
@@ -13,32 +14,16 @@ use super::symlinks::{check_symlink_overwrite, create_symlink_replacing};
 
 enum ScanMessage {
     Entry(PlanEntry),
-    Done,
+    Done(usize),
 }
 
-type BoxCallback = Box<dyn Fn(u64) + Send + Sync>;
-type BoxFileCallback = Box<dyn Fn(&str, u64) + Send + Sync>;
-type BoxNotify = Box<dyn Fn() + Send + Sync>;
-
-pub struct PipelineCallbacks<F: Fn(u64) + Send + Sync> {
-    pub on_progress: F,
-    pub on_new_file: BoxFileCallback,
-    pub on_total_update: BoxCallback,
-    pub on_scan_complete: BoxNotify,
-    pub on_file_found: BoxCallback,
-    pub on_reflink: BoxNotify,
-}
-
-pub async fn pipeline_copy<F>(
+pub async fn pipeline_copy(
     sources: &[PathBuf],
     dst: &Path,
     cli: &Commands,
     excludes: &[regex::Regex],
-    cb: PipelineCallbacks<F>,
-) -> std::result::Result<(), BcmrError>
-where
-    F: Fn(u64) + Send + Sync + Clone + 'static,
-{
+    progress: &ProgressHandle,
+) -> Result<(), BcmrError> {
     #[cfg(not(unix))]
     if cli.is_sync() && !cli.is_dry_run() {
         return Err(BcmrError::InvalidInput(
@@ -51,15 +36,7 @@ where
     let no_deref = cli.is_no_deref() || matches!(cli, Commands::Move { .. });
     let jobs = cli.local_jobs();
     let verbose = cli.is_verbose();
-    let callback = ProgressCallback {
-        callback: cb.on_progress,
-        on_new_file: Arc::from(cb.on_new_file),
-        on_reflink: Arc::from(cb.on_reflink),
-    };
-    let on_total_update = cb.on_total_update;
-    let on_scan_complete = cb.on_scan_complete;
-    let on_file_found = cb.on_file_found;
-
+    let scan_progress = progress.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ScanMessage>(256);
 
     let sources = sources.to_vec();
@@ -67,7 +44,7 @@ where
     let excludes = excludes.to_vec();
     let scanner = tokio::task::spawn_blocking(move || {
         let mut total_size = 0u64;
-        let mut files_found = 0u64;
+        let mut files_found = 0usize;
 
         let result = scan_sources(
             &sources,
@@ -76,38 +53,51 @@ where
             no_deref,
             &excludes,
             |entry, size| {
-                total_size += size;
-                if size > 0 {
+                if !matches!(entry, PlanEntry::CreateDir { .. }) {
+                    total_size = total_size.checked_add(size).ok_or_else(|| {
+                        BcmrError::InvalidInput("selected source size exceeds u64".into())
+                    })?;
                     files_found += 1;
-                    on_total_update(total_size);
-                    on_file_found(files_found);
+                    scan_progress.with(|renderer| {
+                        renderer.set_total_bytes(total_size);
+                        renderer.set_files_found(files_found as u64);
+                    });
                 }
-                if tx.blocking_send(ScanMessage::Entry(entry)).is_err() {
-                    return Ok(());
-                }
-                Ok(())
+                tx.blocking_send(ScanMessage::Entry(entry))
+                    .map_err(|_| BcmrError::Cancelled)
             },
         );
 
-        let _ = tx.blocking_send(ScanMessage::Done);
+        if result.is_ok() {
+            scan_progress.with(|renderer| {
+                renderer.set_total_items(files_found);
+                renderer.set_scanning(false);
+            });
+        }
+        let _ = tx.blocking_send(ScanMessage::Done(files_found));
         result
     });
 
-    let mut dir_entries: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut updates = Vec::new();
+    let mut directories = 0;
     let mut in_flight = tokio::task::JoinSet::new();
+    let mut has_files = false;
 
     while let Some(msg) = rx.recv().await {
         match msg {
             ScanMessage::Entry(entry) => match entry {
-                PlanEntry::CreateDir { ref src, ref dst } => {
-                    if cli.is_sync() {
-                        crate::core::io::create_dir_all_durable_async(dst).await?;
-                    } else {
-                        fs::create_dir_all(dst).await?;
-                    }
-                    dir_entries.push((src.clone(), dst.clone()));
+                PlanEntry::CreateDir {
+                    src,
+                    dst,
+                    permissions,
+                } => {
+                    updates.extend(prepare_directory(&src, &dst, &permissions, cli).await?);
+                    directories += 1;
                 }
-                PlanEntry::CopyFile { ref src, ref dst } => {
+                PlanEntry::CopyFile {
+                    ref src, ref dst, ..
+                } => {
+                    has_files = true;
                     check_overwrite(dst, cli).await?;
 
                     while in_flight.len() >= jobs {
@@ -120,11 +110,16 @@ where
                     let src = src.clone();
                     let dst = dst.clone();
                     let opts = CopyFileOptions::from_cli(cli, test_mode.clone());
-                    let cb = callback.clone();
+                    let cb = progress.clone();
                     in_flight.spawn(async move {
-                        copy_file(&src, &dst, opts, &cb).await?;
+                        copy_file(&src, &dst, opts, &cb, None).await?;
+                        cb.inc_items_processed();
                         if verbose {
-                            eprintln!("'{}' -> '{}'", src.display(), dst.display());
+                            eprintln!(
+                                "'{}' -> '{}'",
+                                terminal_path(src.as_ref()),
+                                terminal_path(dst.as_ref())
+                            );
                         }
                         Ok::<(), BcmrError>(())
                     });
@@ -135,6 +130,7 @@ where
                     kind,
                     ..
                 } => {
+                    progress.includes_links();
                     check_symlink_overwrite(dst, kind, cli)?;
                     if let Some(parent) =
                         dst.parent().filter(|parent| !parent.as_os_str().is_empty())
@@ -154,13 +150,22 @@ where
                         &test_mode,
                     )
                     .await?;
+                    progress.inc_items_processed();
                     if verbose {
-                        eprintln!("'{}' -> '{}' (symlink)", target.display(), dst.display());
+                        eprintln!(
+                            "'{}' -> '{}' (symlink)",
+                            terminal_path(target.as_ref()),
+                            terminal_path(dst.as_ref())
+                        );
                     }
                 }
             },
-            ScanMessage::Done => {
-                on_scan_complete();
+            ScanMessage::Done(count) => {
+                progress.with(|renderer| {
+                    renderer.set_total_items(count);
+                    renderer.set_verify_mode(cli.is_verify() && has_files);
+                    renderer.set_scanning(false);
+                });
                 break;
             }
         }
@@ -172,24 +177,7 @@ where
 
     scanner.await??;
 
-    if cli.is_preserve() {
-        for (src, dst) in dir_entries.iter().rev() {
-            #[cfg(unix)]
-            let handle = if cli.is_sync() {
-                Some(fs::File::open(dst).await?.into_std().await)
-            } else {
-                None
-            };
-            preserve_attributes(src, dst).await?;
-            #[cfg(unix)]
-            if let Some(handle) = handle {
-                tokio::task::spawn_blocking(move || {
-                    crate::core::io::durable_sync_directory_handle_strict(&handle)
-                })
-                .await??;
-            }
-        }
-    }
-
+    finish_directories(updates, cli.is_sync()).await?;
+    crate::ui::operation::record_directories(directories);
     Ok(())
 }

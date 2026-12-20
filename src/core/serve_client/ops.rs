@@ -30,6 +30,21 @@ impl ServeClient {
             },
         )
         .await
+        .map_err(|error| match error {
+            // Older peers transport the OS error as text. Match only the
+            // precise diagnostic, never permission/connection failures.
+            BcmrError::InvalidInput(msg)
+                if matches!(
+                    msg.as_str(),
+                    "No such file or directory (os error 2)"
+                        | "The system cannot find the file specified. (os error 2)"
+                        | "The system cannot find the path specified. (os error 3)"
+                ) =>
+            {
+                BcmrError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, msg))
+            }
+            other => other,
+        })
     }
 
     pub async fn list(&mut self, path: &str) -> Result<Vec<ListEntry>, BcmrError> {
@@ -107,90 +122,110 @@ impl ServeClient {
         }
     }
 
+    #[allow(dead_code)] // Public library API. The CLI uses the progress-aware or adaptive variant.
     pub async fn put(&mut self, path: &str, data: &Path) -> Result<[u8; 32], BcmrError> {
-        self.put_with_overwrite(path, data, false).await
-    }
-
-    pub async fn put_overwrite(&mut self, path: &str, data: &Path) -> Result<[u8; 32], BcmrError> {
-        self.put_with_overwrite(path, data, true).await
-    }
-
-    async fn put_with_overwrite(
-        &mut self,
-        path: &str,
-        data: &Path,
-        overwrite: bool,
-    ) -> Result<[u8; 32], BcmrError> {
-        let metadata = tokio::fs::metadata(data).await?;
-        let size = metadata.len();
-
-        self.send(&Message::Put {
-            path: path.to_owned(),
-            size,
-            offset: 0,
-            overwrite,
-        })
-        .await?;
-
-        // CAS PUT requires one whole 4 MiB block per frame. Under a payload
-        // cap, bounded streaming avoids releasing that block in a single burst.
-        if !crate::core::bandwidth::is_enabled()
-            && self.dedup_enabled
-            && size >= DEDUP_MIN_FILE_SIZE
-        {
-            self.put_with_dedup(data, size).await?;
-        } else {
-            self.put_streaming(data).await?;
-        }
-        self.send(&Message::Done).await?;
-
-        let hex = self
-            .recv_expect("put", |m| match m {
-                Message::Ok { hash } => Ok(hash),
-                other => Err(other),
-            })
-            .await?;
-        let hex = hex.ok_or_else(|| BcmrError::InvalidInput("put response missing hash".into()))?;
-        decode_hex32(&hex)
-    }
-
-    pub async fn put_at(&mut self, path: &str, data: &Path, offset: u64) -> Result<(), BcmrError> {
-        let metadata = tokio::fs::metadata(data).await?;
-        let size = metadata.len();
-        if offset > size {
-            return Err(BcmrError::InvalidInput(format!(
-                "put_at: offset {offset} past local size {size}"
-            )));
-        }
-        self.send(&Message::Put {
-            path: path.to_owned(),
-            size,
-            offset,
-            overwrite: true,
-        })
-        .await?;
-        self.put_streaming_from(data, offset).await?;
-        self.send(&Message::Done).await?;
-        self.recv_expect("put_at", |m| match m {
-            Message::Ok { .. } => Ok(()),
-            other => Err(other),
-        })
-        .await
-    }
-
-    async fn put_streaming_from(&mut self, data: &Path, offset: u64) -> Result<(), BcmrError> {
-        let algo = self.algo;
-        let w = self.writer.as_mut().ok_or_else(BcmrError::writer_taken)?;
-        let tx = self.tx.as_mut().ok_or_else(BcmrError::send_framing_taken)?;
-        super::super::serve_client::write_file_data_frames_from(w, tx, data, offset, algo, &|_| {})
+        let size = tokio::fs::metadata(data).await?.len();
+        self.put_with_progress(path, data, size, false, &|_| {}, &|_| {})
             .await
     }
 
-    async fn put_streaming(&mut self, data: &Path) -> Result<(), BcmrError> {
-        let algo = self.algo;
+    #[allow(dead_code)] // Public library API. The CLI uses the progress-aware or adaptive variant.
+    pub async fn put_overwrite(&mut self, path: &str, data: &Path) -> Result<[u8; 32], BcmrError> {
+        let size = tokio::fs::metadata(data).await?.len();
+        self.put_with_progress(path, data, size, true, &|_| {}, &|_| {})
+            .await
+    }
+
+    /// Report logical data bytes and cached bytes independently.
+    pub async fn put_with_progress(
+        &mut self,
+        path: &str,
+        data: &Path,
+        size: u64,
+        overwrite: bool,
+        on_chunk: &(impl Fn(u64) + Sync),
+        on_skip: &(impl Fn(u64) + Sync),
+    ) -> Result<[u8; 32], BcmrError> {
+        let result = async {
+            self.send(&Message::Put {
+                path: path.to_owned(),
+                size,
+                offset: 0,
+                overwrite,
+            })
+            .await?;
+            // A cache manifest must fit one frame. Rate-limited transfers need
+            // smaller bursts than the fixed block size used by the cache.
+            if !crate::core::bandwidth::is_enabled() && self.dedup_enabled && use_dedup(size) {
+                self.put_with_dedup(data, size, on_chunk, on_skip).await?;
+            } else {
+                self.put_streaming(data, 0..size, on_chunk).await?;
+            }
+            self.send(&Message::Done).await?;
+            let hex = self
+                .recv_expect("put", |m| match m {
+                    Message::Ok { hash } => Ok(hash),
+                    other => Err(other),
+                })
+                .await?
+                .ok_or_else(|| BcmrError::InvalidInput("put response missing hash".into()))?;
+            decode_hex32(&hex)
+        }
+        .await;
+        self.poisoned |= result.is_err();
+        result
+    }
+
+    #[allow(dead_code)] // Public library API. The CLI uses the progress-aware or adaptive variant.
+    pub async fn put_at(&mut self, path: &str, data: &Path, offset: u64) -> Result<(), BcmrError> {
+        let size = tokio::fs::metadata(data).await?.len();
+        self.put_at_with_progress(path, data, offset..size, &|_| {})
+            .await
+    }
+
+    pub async fn put_at_with_progress(
+        &mut self,
+        path: &str,
+        data: &Path,
+        range: std::ops::Range<u64>,
+        on_chunk: &(impl Fn(u64) + Sync),
+    ) -> Result<(), BcmrError> {
+        if range.start > range.end {
+            return Err(BcmrError::InvalidInput(format!(
+                "put_at: offset {} past local size {}",
+                range.start, range.end
+            )));
+        }
+        let result = async {
+            self.send(&Message::Put {
+                path: path.to_owned(),
+                size: range.end,
+                offset: range.start,
+                overwrite: true,
+            })
+            .await?;
+            self.put_streaming(data, range, on_chunk).await?;
+            self.send(&Message::Done).await?;
+            self.recv_expect("put_at", |m| match m {
+                Message::Ok { .. } => Ok(()),
+                other => Err(other),
+            })
+            .await
+        }
+        .await;
+        self.poisoned |= result.is_err();
+        result
+    }
+
+    async fn put_streaming(
+        &mut self,
+        data: &Path,
+        range: std::ops::Range<u64>,
+        on_chunk: &(impl Fn(u64) + Sync),
+    ) -> Result<(), BcmrError> {
         let w = self.writer.as_mut().ok_or_else(BcmrError::writer_taken)?;
         let tx = self.tx.as_mut().ok_or_else(BcmrError::send_framing_taken)?;
-        write_file_data_frames(w, tx, data, algo, &|_| {}).await
+        write_file_data_frames(w, tx, data, range, self.algo, on_chunk).await
     }
 
     #[allow(dead_code)]
@@ -264,6 +299,7 @@ impl ServeClient {
             remote_offset,
             local_offset,
             length,
+            &|_| {},
         )
         .await
     }
@@ -275,6 +311,7 @@ impl ServeClient {
         remote_offset: u64,
         local_offset: u64,
         length: u64,
+        on_chunk: &(impl Fn(u64) + Sync),
     ) -> Result<(), BcmrError> {
         self.send(&Message::GetChunked {
             path: remote.to_owned(),
@@ -308,6 +345,7 @@ impl ServeClient {
                             )
                         })
                         .await??;
+                        on_chunk(next_written - written);
                     } else {
                         let mut offset = write_offset;
                         for chunk in decoded.chunks(crate::core::bandwidth::chunk_size()) {
@@ -320,6 +358,7 @@ impl ServeClient {
                                 )
                             })
                             .await??;
+                            on_chunk(chunk.len() as u64);
                             offset = offset.checked_add(chunk.len() as u64).ok_or_else(|| {
                                 BcmrError::InvalidInput(
                                     "get_chunked local write offset overflowed u64".into(),
@@ -347,43 +386,51 @@ impl ServeClient {
         }
     }
 
-    async fn put_with_dedup(&mut self, data: &Path, size: u64) -> Result<(), BcmrError> {
-        let hashes = compute_block_hashes(data, size).await?;
+    async fn put_with_dedup(
+        &mut self,
+        data: &Path,
+        size: u64,
+        on_chunk: &(impl Fn(u64) + Sync),
+        on_skip: &(impl Fn(u64) + Sync),
+    ) -> Result<(), BcmrError> {
+        use tokio::io::AsyncSeekExt;
+        let (file, snapshot, hashes) = compute_block_hashes(data, size).await?;
         let n_blocks = hashes.len();
-
         self.send(&Message::HaveBlocks {
             block_size: DEDUP_BLOCK_SIZE as u32,
             hashes,
         })
         .await?;
-
         let bits = self
             .recv_expect("MissingBlocks", |m| match m {
                 Message::MissingBlocks { bits } => Ok(bits),
                 other => Err(other),
             })
             .await?;
+        validate_missing_blocks(&bits, n_blocks)?;
 
-        let mut file = File::open(data).await?;
-        let mut buf = vec![0u8; DEDUP_BLOCK_SIZE];
+        // Retain the exact file used for hashing. Seek over cache hits,
+        // including whole runs of adjacent blocks, instead of rereading them.
+        let mut file = File::from_std(file);
+        let mut position = size;
         for idx in 0..n_blocks {
-            let mut filled = 0;
-            while filled < DEDUP_BLOCK_SIZE {
-                let n = file.read(&mut buf[filled..]).await?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
+            let offset = idx as u64 * DEDUP_BLOCK_SIZE as u64;
+            let length = (size - offset).min(DEDUP_BLOCK_SIZE as u64);
+            if (bits[idx / 8] >> (idx % 8)) & 1 == 0 {
+                on_skip(length);
+                continue;
             }
-            if filled == 0 {
-                break;
+            if position != offset {
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
             }
-            if (bits.get(idx / 8).copied().unwrap_or(0) >> (idx % 8)) & 1 == 1 {
-                let frame = compress::encode_block(self.algo, buf[..filled].to_vec())?;
-                self.send(&frame).await?;
-            }
+            let mut block = vec![0u8; length as usize];
+            file.read_exact(&mut block).await?;
+            let frame = compress::encode_block(self.algo, block)?;
+            self.send(&frame).await?;
+            on_chunk(length);
+            position = offset + length;
         }
-        Ok(())
+        crate::core::io::confirm_upload_source(data, &snapshot).await
     }
 
     pub(super) fn take_writer(&mut self) -> Result<(BoxedWriter, SendHalf), BcmrError> {
@@ -410,13 +457,9 @@ impl ServeClient {
                 self.tx = Some(tx_back);
                 Ok(())
             }
-            Ok(Err(writer_err)) => {
-                if reader_errored {
-                    Ok(())
-                } else {
-                    Err(writer_err)
-                }
-            }
+            Ok(Err(error @ BcmrError::SourceChanged(_))) => Err(error),
+            Ok(Err(_)) if reader_errored => Ok(()),
+            Ok(Err(error)) => Err(error),
             Err(join_err) if !join_err.is_cancelled() => Err(BcmrError::InvalidInput(format!(
                 "writer task join failed: {join_err}"
             ))),
@@ -473,36 +516,74 @@ impl ServeClient {
     }
 }
 
-async fn compute_block_hashes(path: &Path, size: u64) -> Result<Vec<[u8; 32]>, BcmrError> {
+fn use_dedup(size: u64) -> bool {
+    size >= DEDUP_MIN_FILE_SIZE
+        && size.div_ceil(DEDUP_BLOCK_SIZE as u64) <= crate::core::protocol::MAX_DEDUP_BLOCKS as u64
+}
+
+fn validate_missing_blocks(bits: &[u8], count: usize) -> Result<(), BcmrError> {
+    let used = count % 8;
+    if bits.len() != count.div_ceil(8)
+        || (used != 0 && bits.last().is_some_and(|byte| byte >> used != 0))
+    {
+        return Err(BcmrError::InvalidInput(
+            "malformed MissingBlocks bitmap".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn compute_block_hashes(
+    path: &Path,
+    size: u64,
+) -> Result<
+    (
+        std::fs::File,
+        crate::core::io::FileFingerprint,
+        Vec<[u8; 32]>,
+    ),
+    BcmrError,
+> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<Vec<[u8; 32]>, std::io::Error> {
+    tokio::task::spawn_blocking(move || -> Result<_, BcmrError> {
         use std::io::Read;
-        let mut file = std::fs::File::open(&path)?;
-        let n_blocks = (size).div_ceil(DEDUP_BLOCK_SIZE as u64) as usize;
+        let (mut file, metadata) = crate::core::io::open_regular_source(&path)?;
+        if metadata.len() != size {
+            return Err(BcmrError::SourceChanged(path));
+        }
+        let snapshot = crate::core::io::FileFingerprint::from_metadata(&metadata);
+        let n_blocks = size.div_ceil(DEDUP_BLOCK_SIZE as u64) as usize;
         let mut hashes = Vec::with_capacity(n_blocks);
         let mut buf = vec![0u8; DEDUP_BLOCK_SIZE];
-        loop {
-            let mut filled = 0;
-            while filled < DEDUP_BLOCK_SIZE {
-                let n = file.read(&mut buf[filled..])?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            if filled == 0 {
-                break;
-            }
-            let mut h = [0u8; 32];
-            h.copy_from_slice(blake3::hash(&buf[..filled]).as_bytes());
-            hashes.push(h);
-            if filled < DEDUP_BLOCK_SIZE {
-                break;
-            }
+        let mut remaining = size;
+        while remaining > 0 {
+            let n = remaining.min(DEDUP_BLOCK_SIZE as u64) as usize;
+            file.read_exact(&mut buf[..n])?;
+            hashes.push(*blake3::hash(&buf[..n]).as_bytes());
+            remaining -= n as u64;
         }
-        Ok(hashes)
+        Ok((file, snapshot, hashes))
     })
-    .await
-    .map_err(|e| BcmrError::InvalidInput(format!("hash task panicked: {}", e)))?
-    .map_err(BcmrError::Io)
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_manifests_fall_back_before_allocation() {
+        let max = crate::core::protocol::MAX_DEDUP_BLOCKS as u64 * DEDUP_BLOCK_SIZE as u64;
+        assert!(use_dedup(max));
+        assert!(!use_dedup(max + 1));
+        assert!(!use_dedup(u64::MAX));
+    }
+
+    #[test]
+    fn missing_blocks_requires_exact_coverage() {
+        assert!(validate_missing_blocks(&[0xff, 1], 9).is_ok());
+        for bits in [&[0xff][..], &[0xff, 2], &[0xff, 1, 0]] {
+            assert!(validate_missing_blocks(bits, 9).is_err());
+        }
+    }
 }

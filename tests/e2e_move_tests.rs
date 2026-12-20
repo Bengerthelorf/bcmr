@@ -54,6 +54,39 @@ fn create_file_symlink(_target: &Path, _link: &Path) -> bool {
 }
 
 #[test]
+#[cfg(feature = "test-support")]
+fn forced_rename_does_not_replace_a_new_occupant() {
+    for (fault, expected) in [
+        (
+            "create_destination_before_finalize",
+            "racing destination must survive",
+        ),
+        (
+            "replace_destination_before_finalize",
+            "external replacement must survive",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        fs::write(&source, "source bytes").unwrap();
+        if fault.starts_with("replace") {
+            fs::write(&target, "original bytes").unwrap();
+        }
+        let result = Command::new(bcmr_bin())
+            .args(["move", "-fy", "--test-mode", fault])
+            .arg(&source)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{fault}: {result:?}");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "source bytes");
+        assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+
+#[test]
 fn e2e_move_single_file() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.txt");

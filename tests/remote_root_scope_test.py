@@ -28,17 +28,47 @@ class RemoteRootScopeTests(unittest.TestCase):
                               capture_output=True, timeout=30)
 
     def check_report(self, result):
-        # Progress events precede the final (possibly pretty-printed) result.
-        decoder = json.JSONDecoder()
-        remaining = result.stdout.lstrip()
-        reports = []
-        while remaining:
-            value, end = decoder.raw_decode(remaining)
-            if isinstance(value, dict) and "in_sync" in value:
-                reports.append(value)
-            remaining = remaining[end:].lstrip()
-        self.assertEqual(len(reports), 1, result.stdout)
-        return reports[0]
+        # Agent consumers should be able to parse the complete stdout.
+        report = json.loads(result.stdout)
+        self.assertEqual(report["command"], "check")
+        return report
+
+    def test_check_separate_remote_hosts_have_separate_sessions(self):
+        self.put(self.home, "first", "one")
+        self.put(self.home, "second", "bad")
+        self.put(self.second, "second", "two")
+        self.put(self.local, "first", "one")
+        self.put(self.local, "second", "two")
+        result = self.run_check("fixture:first", "second:second", self.local)
+        self.assert_ok(result)
+        self.assertEqual(self.check_report(result)["summary"]["hashed_files"], 2)
+
+    def test_check_unavailable_mtime_falls_back_to_hash_and_missing_is_distinct(self):
+        self.put(self.home, "tree/payload", "aaa")
+        self.put(self.local, "tree/payload", "bbb")
+        result = self.run_check("-r", "legacy:tree", self.local)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(self.check_report(result)["summary"]["hashed_files"], 1)
+        for host in ("fixture", "legacy"):
+            result = self.run_check(self.local / "tree/payload", f"{host}:absent")
+            self.assertEqual(result.returncode, 1, result)
+            self.assertEqual(self.check_report(result)["summary"]["added"], 1)
+
+    def test_check_prunes_excluded_links_and_uses_source_path_for_both_trees(self):
+        self.put(self.local, 'source/keep', 'aaa')
+        (self.local / 'source/loop').symlink_to('.', target_is_directory=True)
+        self.put(self.home, 'ignored-parent/source/keep', 'aaa')
+        self.put(self.home, 'ignored-parent/source/extra', 'bbb')
+        (self.home / 'ignored-parent/source/loop').symlink_to('.', target_is_directory=True)
+        for host in ('fixture', 'legacy'):
+            with self.subTest(host=host):
+                result = self.run_check('-rV', '-e', 'ignored-parent|loop', 'source',
+                                        f'{host}:ignored-parent')
+                self.assertEqual(result.returncode, 1, result)
+                report = self.check_report(result)
+                self.assertEqual(report['summary']['hashed_files'], 1)
+                self.assertEqual([item['path'] for item in report['missing']], ['extra'])
+                self.assertNotIn('added', report)
 
     # Catches applying the default home jail to ordinary SSH downloads.
     def test_download_absolute_file_outside_remote_home(self):
@@ -124,6 +154,9 @@ class RemoteRootScopeTests(unittest.TestCase):
                 self.assert_ok(self.run_bcmr("copy", "fixture:payload.txt", destination,
                                              env=env))
                 self.assertEqual(destination.read_text(), "real home bytes")
+                self.assert_ok(self.run_bcmr("remove", "-f", "fixture:~/payload.txt", env=env))
+                self.assertFalse((home / "payload.txt").exists())
+                self.assertEqual((base / "payload.txt").read_text(), "fake home bytes")
 
     # Preserve both login-directory anchoring and the contents-copy convention.
     def test_empty_and_dot_remote_source_copy_home_contents(self):
@@ -212,6 +245,7 @@ class RemoteRootScopeTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(destination.exists())
         self.assertRegex(result.stderr.lower(), r"permission denied|not permitted")
+        self.assertNotIn("authentication failed", result.stderr.lower())
 
     @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() == 0,
                      "requires a non-root POSIX user for mode-bit write denial")
@@ -224,6 +258,7 @@ class RemoteRootScopeTests(unittest.TestCase):
         result = self.run_bcmr("copy", source, f"fixture:{directory}/payload.txt")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertRegex(result.stderr.lower(), r"permission denied|not permitted")
+        self.assertNotIn("authentication failed", result.stderr.lower())
         directory.chmod(0o700)
         self.assertEqual(list(directory.iterdir()), [])
 

@@ -3,7 +3,7 @@ use super::backend::{invalid, missing, session};
 use super::{RemotePath, RemoteTreeEntry};
 use crate::core::error::BcmrError;
 use crate::core::file_metadata::PortableFileMetadata;
-use crate::core::sftp::{flags, Attrs};
+use crate::core::sftp::{flags, Attrs, MAX_IO_LEN, MAX_WINDOW_LEN};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -140,12 +140,27 @@ pub(crate) async fn inventory(
     no_deref: bool,
     excludes: &[regex::Regex],
 ) -> Result<Vec<RemoteTreeEntry>, BcmrError> {
+    inventory_selected(root, no_deref, |relative| {
+        crate::core::traversal::is_remote_entry_excluded(&root.path, relative, excludes)
+    })
+    .await
+}
+
+pub(super) async fn inventory_selected(
+    root: &RemotePath,
+    no_deref: bool,
+    excluded: impl Fn(&str) -> bool,
+) -> Result<Vec<RemoteTreeEntry>, BcmrError> {
     let session = session(&root.ssh_target()).await?;
     let mut client = session.lock().await;
-    let mut pending = vec![(String::new(), Vec::<Vec<u8>>::new())];
+    let mut pending = vec![(String::new(), 0usize)];
+    let mut ancestors = Vec::<Vec<u8>>::new();
     let mut result = Vec::new();
-    while let Some((relative, mut ancestors)) = pending.pop() {
-        if crate::core::traversal::is_remote_entry_excluded(&root.path, &relative, excludes) {
+    while let Some((relative, depth)) = pending.pop() {
+        // Pending entries are ordered depth first. Share one active path
+        // instead of cloning a vector of full realpaths for every sibling.
+        ancestors.truncate(depth);
+        if excluded(&relative) {
             continue;
         }
         let path = if relative.is_empty() {
@@ -187,14 +202,17 @@ pub(crate) async fn inventory(
             let mut children = client.readdir(&path.path).await?;
             children.sort_by(|a, b| a.0.cmp(&b.0));
             for (raw, _) in children.into_iter().rev() {
-                let selected = if relative.is_empty() {
-                    String::from_utf8_lossy(&raw).into_owned()
-                } else {
-                    format!("{relative}/{}", String::from_utf8_lossy(&raw))
-                };
-                if crate::core::traversal::is_remote_entry_excluded(&root.path, &selected, excludes)
-                {
-                    continue;
+                if std::str::from_utf8(&raw).is_err() {
+                    // Allow an explicit exclusion to prune a non-UTF8 entry.
+                    let name = String::from_utf8_lossy(&raw);
+                    let selected = if relative.is_empty() {
+                        name.into_owned()
+                    } else {
+                        format!("{relative}/{name}")
+                    };
+                    if excluded(&selected) {
+                        continue;
+                    }
                 }
                 let name = utf8(raw, "directory entry")?;
                 let selected = if relative.is_empty() {
@@ -202,12 +220,16 @@ pub(crate) async fn inventory(
                 } else {
                     format!("{relative}/{name}")
                 };
-                pending.push((selected, ancestors.clone()));
+                pending.push((selected, depth + 1));
             }
         }
         result.push(RemoteTreeEntry {
             path: relative,
-            size: metadata.size.unwrap_or(0),
+            size: match metadata.size {
+                Some(size) => size,
+                None if metadata.is_dir() || link_target.is_some() => 0,
+                None => return Err(invalid(format!("missing SFTP file size for '{path}'"))),
+            },
             is_dir: metadata.is_dir(),
             link_target,
         });
@@ -275,18 +297,28 @@ pub(crate) async fn hash(remote: &RemotePath, length: Option<u64>) -> Result<Str
     let result = async {
         let mut hasher = blake3::Hasher::new();
         let mut offset = 0u64;
+        let mut window = if length.is_some() {
+            MAX_WINDOW_LEN
+        } else {
+            MAX_IO_LEN
+        };
         loop {
             let remaining = length.unwrap_or(u64::MAX).saturating_sub(offset);
             if remaining == 0 {
                 break;
             }
             let data = client
-                .read(&handle, offset, remaining.min(64 * 1024) as usize)
+                .read_window(&handle, offset, remaining.min(window as u64) as usize)
                 .await?;
             if data.is_empty() {
                 break;
             }
             offset += data.len() as u64;
+            window = if data.len().is_multiple_of(MAX_IO_LEN) {
+                MAX_WINDOW_LEN
+            } else {
+                MAX_IO_LEN
+            };
             hasher.update(&data);
         }
         if length.is_some_and(|length| offset != length) {

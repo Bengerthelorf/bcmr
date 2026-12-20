@@ -35,16 +35,13 @@ EXAMPLES:
       targets cannot be force-replaced while preserving ACL/xattr safety.
 
 ENVIRONMENT:
-  BCMR_CAS_DIR                  CAS directory (default: $XDG_CACHE_HOME/bcmr/cas)
-  BCMR_CAS_CAP_MB               CAS size cap in MB
+  BCMR_SFTP_REQUESTS            1–128 SFTP requests per window (default 32, 1 serial)
+  BCMR_CAS_DIR                  CAS directory (platform local data directory + bcmr/cas)
+  BCMR_CAS_CAP_MB               CAS soft cap in MiB (default 1024, 0 unlimited)
   BCMR_DEBUG_SSH_STDERR=1       surface ssh stderr for debugging
   BCMR_RENDEZVOUS_TIMEOUT_SECS  direct-TCP rendezvous timeout (seconds)
-  BCMR_SSH_NO_MULTIPLEX=1       disable ControlMaster (one TCP per process).
-                                Only helps if the remote's sshd has been tuned
-                                (e.g. MaxStartups N:0:N to disable throttling);
-                                with default MaxStartups 10:30:60 this is worse
-                                than the default muxed path at parallelism >10.
-  BCMR_UNSAFE_LAN_LISTEN=1      opt-in to LAN listen on 'bcmr serve' (requires peer-auth)
+  BCMR_SSH_NO_MULTIPLEX=1       disable legacy SSH control socket reuse
+                                (also disabled without a safe private directory)
   NO_COLOR                      any non-empty value disables colored output
   TERM=dumb                     selects plain renderer
 
@@ -76,7 +73,8 @@ INSTALLATION:
   The default is ~/.local/bin/bcmr. A different PATH entry can shadow it; each
   result shows the selected installation and the PATH-resolved path and version.
   Matching platforms upload the local executable. Other platforms download the
-  release with the local version number and verify the installed version.
+  matching release and verify its SHA-256 manifest. Staged bytes are checked
+  before execution. The version check runs as the login user.
 
 SUDO:
   In an interactive terminal, SSH requests a remote PTY for native sudo password
@@ -159,14 +157,18 @@ EXAMPLES:
   JSON output for scripts:
       bcmr check -r --json ./project/ host:archive/
 
+  Verify every equal-size file pair, including unchanged timestamps:
+      bcmr check -r --checksum ./project/ host:archive/
+
   Skip content hashing (legacy size+mtime only):
       bcmr check -r --no-hash ./project/ host:archive/
 
 DIRECTORIES:
   An existing destination directory is a parent: source project/ is compared
   against destination/project/. Use the same parent passed to recursive copy.
-  Matching size + mtime is trusted for directory entries. Explicit file pairs
-  are always hash-checked unless --no-hash is given.
+  By default, equal size and mtime can skip a recursive content check.
+  Equal-size explicit file pairs are hashed unless --no-hash is given.
+  Use -V for content checks even when timestamps match.
 ";
 
 const INIT_AFTER_LONG_HELP: &str = "\
@@ -264,7 +266,6 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     /// Argument defaults for copy/move/remove/check (overrides BCMR_PROFILE)
-    // argv_inject consumes --profile before clap parses; declared here only so it shows in --help.
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
@@ -373,7 +374,7 @@ pub struct CopyMoveArgs {
     #[arg(short = 'e', long)]
     pub exclude: Option<Vec<String>>,
 
-    /// Progress display: auto, tui, inline, plain, or off
+    /// Live progress below the command (tui aliases inline), plain summary, or off
     #[arg(long, value_enum, default_value = "auto")]
     pub progress: ProgressMode,
 
@@ -400,7 +401,7 @@ pub struct CopyMoveArgs {
     #[arg(short = 's', long, default_value_t = false)]
     pub strict: bool,
 
-    /// Append to partial destination (local: size only; remote: hash-checked prefix)
+    /// Append to a partial destination (local copy without -V or -s trusts size)
     #[arg(short = 'a', long, default_value_t = false)]
     pub append: bool,
 
@@ -412,7 +413,7 @@ pub struct CopyMoveArgs {
     #[arg(long, default_value_t = false)]
     pub sync: bool,
 
-    /// Parallel local file copies (default: CPU count, capped at 8)
+    /// Parallel local file copies, 1–128 (default: CPU count, capped at 8)
     #[arg(short = 'j', long = "jobs", value_parser = parse_positive_usize)]
     pub jobs: Option<usize>,
 
@@ -428,7 +429,7 @@ pub struct CopyMoveArgs {
     #[arg(long, default_value_t = false)]
     pub fast: bool,
 
-    /// Data-plane transport: ssh (default) or direct (AES-256-GCM TCP)
+    /// Prefer SSH (default) or direct AES-256-GCM TCP with SSH preflight fallback
     #[arg(long, value_enum, default_value_t = DirectMode::Ssh)]
     pub direct: DirectMode,
 }
@@ -474,15 +475,15 @@ pub enum Commands {
         #[command(flatten)]
         args: CopyMoveArgs,
 
-        /// Copy-on-Write (reflink): force, auto, disable
+        /// Copy-on-Write (reflink): force (local only), auto, disable
         #[arg(long, num_args = 0..=1, default_missing_value = "auto")]
         reflink: Option<String>,
 
-        /// Sparse file creation: force, auto, disable
+        /// Sparse file creation: force (local only), auto, disable
         #[arg(long, num_args = 0..=1, default_missing_value = "auto")]
         sparse: Option<String>,
 
-        /// Number of parallel connections (default from scp.parallel_transfers)
+        /// Number of parallel connections, 1–128 (default from scp.parallel_transfers)
         #[arg(short = 'P', long, value_parser = parse_positive_usize)]
         parallel: Option<usize>,
     },
@@ -500,11 +501,11 @@ pub enum Commands {
         #[arg(value_parser = parse_job_id)]
         job_id: Option<String>,
 
-        /// Remove the named job's log file (use --all to drop every job)
+        /// Remove a completed job log (use --all for all eligible logs)
         #[arg(long)]
         rm: bool,
 
-        /// With --rm, target every job log
+        /// With --rm, target completed job logs
         #[arg(long, requires = "rm", conflicts_with = "job_id")]
         all: bool,
 
@@ -515,6 +516,10 @@ pub enum Commands {
         /// Follow a running job's NDJSON log until its terminal result
         #[arg(long, requires = "job_id", conflicts_with_all = ["rm", "all", "gc"])]
         watch: bool,
+
+        /// Watch inline (tui aliases inline), replay plain lines, or show only the result
+        #[arg(long, value_enum, default_value = "auto", requires = "watch")]
+        progress: ProgressMode,
     },
 
     /// Check for updates and self-update
@@ -580,10 +585,10 @@ pub enum Commands {
 
     #[command(hide = true)]
     Serve {
-        /// Restrict all paths to this directory (defaults to $HOME)
+        /// Root directory (stdio defaults to $HOME, --listen requires a dedicated directory)
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Listen on a TCP address instead of stdin/stdout (loopback only)
+        /// Local testing only. Loopback TCP has no peer authentication
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
     },
@@ -622,6 +627,15 @@ pub enum Commands {
         /// Skip content hashing — flag size-matched, mtime-drifted files as modified
         #[arg(long = "no-hash")]
         no_hash: bool,
+
+        /// Hash all equal-size file pairs, even if timestamps match
+        #[arg(
+            short = 'V',
+            long,
+            visible_alias = "verify",
+            conflicts_with = "no_hash"
+        )]
+        checksum: bool,
     },
 
     /// Remove files or directories
@@ -659,7 +673,7 @@ pub enum Commands {
         #[arg(short = 'e', long, value_name = "PATTERN", value_delimiter = ',')]
         exclude: Option<Vec<String>>,
 
-        /// Progress display: auto, tui, inline, plain, or off
+        /// Live progress below the command (tui aliases inline), plain summary, or off
         #[arg(long, value_enum, default_value = "auto")]
         progress: ProgressMode,
 
@@ -680,6 +694,7 @@ pub enum Commands {
 pub enum TestMode {
     Delay(u64),
     SpeedLimit(u64),
+    #[cfg(feature = "test-support")]
     CorruptBeforeFinalize,
     #[cfg(feature = "test-support")]
     TruncateSourceAfterSnapshot,
@@ -758,7 +773,9 @@ impl Commands {
         self.copy_move_args()
             .map(|args| args.progress)
             .or(match self {
-                Commands::Remove { progress, .. } => Some(*progress),
+                Commands::Remove { progress, .. } | Commands::Status { progress, .. } => {
+                    Some(*progress)
+                }
                 _ => None,
             })
             .unwrap_or_default()
@@ -788,6 +805,10 @@ impl Commands {
 
     pub fn is_verify(&self) -> bool {
         self.copy_move_args().is_some_and(|a| a.verify)
+    }
+
+    pub(crate) fn can_replace_target(&self) -> bool {
+        self.is_force() || self.is_resume() || self.is_append() || self.is_strict()
     }
 
     pub fn is_resume(&self) -> bool {
@@ -909,7 +930,8 @@ impl Commands {
     }
 
     pub fn is_verbose(&self) -> bool {
-        !self.is_quiet()
+        !crate::config::is_json_mode()
+            && !self.is_quiet()
             && (self.copy_move_args().is_some_and(|a| a.verbose)
                 || matches!(self, Commands::Remove { verbose: true, .. }))
     }
@@ -926,25 +948,51 @@ impl Commands {
     }
 }
 
+fn input_error(message: &str, code: i32) -> ! {
+    if crate::config::is_json_mode() {
+        let _ = crate::ui::json::emit_terminal_error("bcmr", message.trim_end(), "invalid_input");
+    } else {
+        eprintln!("Error: {}", crate::ui::utils::terminal_text(message));
+    }
+    std::process::exit(code)
+}
+
+fn parsed_cli(parsed: Result<Cli, clap::Error>) -> Cli {
+    match parsed {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() && crate::config::is_json_mode() => {
+            input_error(&error.to_string(), error.exit_code())
+        }
+        Err(error) => error.exit(),
+    }
+}
+
 pub fn parse_args() -> Cli {
-    let raw: Vec<String> = std::env::args().collect();
-    // We can't set propagate_version: clap would auto-assign -V to every
-    // subcommand, colliding with --verify. Probe long-only subcommand versions.
-    if subcommand_version_requested(&raw) {
+    let args: Vec<_> = std::env::args_os().collect();
+    // Parse failures happen before the normal dispatch sets the output mode.
+    // Never interpret a literal filename after -- as a global option.
+    crate::config::set_json_mode(
+        args.iter()
+            .skip(1)
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--json" || a == "--_bg"),
+    );
+    let raw: Vec<String> = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .unwrap_or_else(|_| input_error("arguments must be valid UTF-8", 2))
+        })
+        .collect();
+    // Propagating -V would collide with --verify. Only build the extra clap
+    // command when a long version flag is actually present.
+    if raw.iter().any(|arg| arg == "--version") && subcommand_version_requested(&raw) {
         println!("bcmr {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
-    // Let clap identify real help/version requests before touching config.
-    // This respects option values and `--`, unlike scanning for flag text.
-    match Cli::try_parse_from(&raw) {
-        Err(error)
-            if matches!(
-                error.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) =>
-        {
-            error.exit();
-        }
+    let parsed = Cli::try_parse_from(&raw);
+    match &parsed {
+        Err(error) if !error.use_stderr() => error.exit(),
         Ok(cli)
             if matches!(
                 &cli.command,
@@ -954,37 +1002,36 @@ pub fn parse_args() -> Cli {
             if let Some(path) = &cli.config {
                 std::env::set_var("BCMR_CONFIG", path);
             }
-            return cli;
+            return parsed_cli(parsed);
         }
         _ => {}
     }
-    // CONFIG is Lazy and reads $BCMR_CONFIG; propagate --config before the
-    // first deref so host/profile defaults come from the file the user named.
+    for selector in ["--config", "--profile"] {
+        let options = raw.iter().skip(1).take_while(|arg| *arg != "--");
+        if options
+            .filter(|arg| arg.split('=').next() == Some(selector))
+            .nth(1)
+            .is_some()
+        {
+            input_error(&format!("{selector} cannot be supplied more than once"), 2);
+        }
+    }
     if let Some(path) = pre_scan_config_path(&raw) {
-        if let Err(msg) = validate_explicit_config(&path) {
-            eprintln!("Error: {msg}");
-            std::process::exit(64);
+        if let Err(msg) = crate::config::select_explicit_config(&path) {
+            input_error(&msg, 64);
         }
         std::env::set_var("BCMR_CONFIG", path);
     }
-    let injected = crate::app::argv_inject::inject_defaults(raw, &crate::config::CONFIG)
-        .unwrap_or_else(|e| {
-            eprintln!("Error: {e}");
-            std::process::exit(64);
-        });
-    Cli::parse_from(injected)
-}
-
-fn validate_explicit_config(path: &str) -> Result<(), String> {
-    let p = std::path::Path::new(path);
-    if !p.exists() {
-        return Err(format!("--config file not found: {path}"));
+    let config = &*crate::config::CONFIG;
+    let cli = parsed_cli(parsed);
+    let env_profile = std::env::var("BCMR_PROFILE").ok().filter(|s| !s.is_empty());
+    let profile = cli.profile.as_deref().or(env_profile.as_deref());
+    if config.host.is_empty() && profile.is_none() {
+        return cli;
     }
-    config::Config::builder()
-        .add_source(config::File::from(p.to_path_buf()))
-        .build()
-        .map_err(|e| format!("--config '{path}' is not valid: {e}"))?;
-    Ok(())
+    let injected = crate::app::argv_inject::inject_defaults(raw, config, profile)
+        .unwrap_or_else(|e| input_error(&e, 64));
+    parsed_cli(Cli::try_parse_from(injected))
 }
 
 fn subcommand_version_requested(argv: &[String]) -> bool {
@@ -1008,7 +1055,7 @@ fn subcommand_version_requested(argv: &[String]) -> bool {
 }
 
 fn pre_scan_config_path(argv: &[String]) -> Option<String> {
-    let mut iter = argv.iter().peekable();
+    let mut iter = argv.iter().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--" {
             break;
@@ -1027,11 +1074,9 @@ fn parse_test_mode(s: &str) -> Result<TestMode, String> {
     if s == "none" {
         return Ok(TestMode::None);
     }
-    if s == "corrupt_before_finalize" {
-        return Ok(TestMode::CorruptBeforeFinalize);
-    }
     #[cfg(feature = "test-support")]
     match s {
+        "corrupt_before_finalize" => return Ok(TestMode::CorruptBeforeFinalize),
         "truncate_source_after_snapshot" => {
             return Ok(TestMode::TruncateSourceAfterSnapshot);
         }
@@ -1074,12 +1119,12 @@ fn parse_test_mode(s: &str) -> Result<TestMode, String> {
     if parts.len() == 2 {
         match (parts[0], parts[1].parse::<u64>()) {
             ("delay", Ok(ms)) => Ok(TestMode::Delay(ms)),
-            ("speed_limit", Ok(bps)) => Ok(TestMode::SpeedLimit(bps)),
+            ("speed_limit", Ok(bps)) if bps > 0 => Ok(TestMode::SpeedLimit(bps)),
             _ => Err(format!("Invalid test mode format: {}", s)),
         }
     } else {
         Err(format!(
-            "Invalid test mode '{}'. Expected: none, corrupt_before_finalize, delay:<ms>, or speed_limit:<bps>",
+            "Invalid test mode '{}'. Expected: none, delay:<ms>, or speed_limit:<bps>",
             s
         ))
     }
@@ -1091,6 +1136,12 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
         .map_err(|_| format!("expected a positive integer, got '{s}'"))?;
     if value == 0 {
         return Err("must be greater than zero".to_string());
+    }
+    if value > crate::core::MAX_PARALLELISM {
+        return Err(format!(
+            "cannot exceed {} workers",
+            crate::core::MAX_PARALLELISM
+        ));
     }
     Ok(value)
 }
@@ -1297,6 +1348,20 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn production_rejects_mutating_test_modes() {
+        for name in [
+            "corrupt_before_finalize",
+            "truncate_source_after_stage_write",
+            "replace_destination_before_finalize",
+            "fail_symlink_commit",
+        ] {
+            assert!(parse_test_mode(name).is_err(), "{name}");
+        }
+    }
+
+    #[cfg(feature = "test-support")]
     #[test]
     fn test_parse_test_mode_corrupt_before_finalize() {
         match parse_test_mode("corrupt_before_finalize").unwrap() {

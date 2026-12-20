@@ -38,3 +38,12 @@ directory and fails if a file appears while confirmation is pending.
 Remote removal currently supports one aggregate confirmation, not `--interactive`
 per-item prompts or `--exclude`. Unsupported options are rejected before any
 selected path is removed. `--dry-run` previews without asking for confirmation.
+
+Local deletion captures the selected entries once and checks their identity
+before unlinking. Changed entries or new children can cause failure after
+earlier entries were removed. A mixed command collects local and remote
+confirmations before deletion. Use a named path.
+
+Remote dry runs list operands. A recursive SSH removal can affect descendants
+present when the remote command runs. JSON counts completed remote operands,
+sets `bytes_complete` to false and reports only known local bytes.

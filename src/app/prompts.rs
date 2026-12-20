@@ -1,8 +1,54 @@
 use crate::commands;
 use crate::config::is_json_mode;
-use crate::ui::utils::format_bytes;
+use crate::core::error::BcmrError;
+use crate::ui::utils::{format_bytes, terminal_path, terminal_text};
 use anyhow::Result;
 use std::io::{self, IsTerminal, Write};
+
+/// A terminal read can otherwise outlive SIGINT/SIGTERM. A plain reader thread
+/// lets the CLI exit on cancellation without waiting for an answer at shutdown.
+fn read_answer() -> Result<String, BcmrError> {
+    use crate::core::interrupt;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    interrupt::check()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("bcmr-confirm".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let result = io::stdin().read_line(&mut line).map(|_| line);
+            let _ = tx.send(result);
+        })?;
+    loop {
+        interrupt::check()?;
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(answer) => {
+                interrupt::check()?;
+                let line = answer?;
+                if !line.ends_with('\n') {
+                    return Err(BcmrError::Cancelled);
+                }
+                return Ok(line);
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("confirmation reader stopped").into());
+            }
+        }
+    }
+}
+
+pub(crate) fn read_consent(allow_word: bool) -> Result<bool, BcmrError> {
+    let line = read_answer().inspect_err(|_| {
+        let _ = writeln!(io::stdout().lock());
+    })?;
+    if !io::stdout().is_terminal() {
+        writeln!(io::stdout().lock())?;
+    }
+    let answer = line.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || (allow_word && answer.eq_ignore_ascii_case("yes")))
+}
 
 pub(crate) fn prompt_yes_no(message: &str) -> Result<bool> {
     if is_json_mode() {
@@ -15,9 +61,7 @@ pub(crate) fn prompt_yes_no(message: &str) -> Result<bool> {
     }
     print!("{} [y/N] ", message);
     io::stdout().flush()?;
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    Ok(input.trim().eq_ignore_ascii_case("y"))
+    Ok(read_consent(false)?)
 }
 
 pub(crate) fn confirm_overwrite(files: &[commands::copy::FileToOverwrite]) -> Result<bool> {
@@ -29,7 +73,7 @@ pub(crate) fn confirm_overwrite(files: &[commands::copy::FileToOverwrite]) -> Re
         println!(
             "  {} {}",
             if file.is_dir { "DIR:" } else { "FILE:" },
-            file.path.display()
+            terminal_path(&file.path)
         );
     }
     prompt_yes_no("\nDo you want to proceed?")
@@ -48,7 +92,9 @@ pub(crate) fn confirm_removal(files: &[commands::remove::FileToRemove]) -> Resul
             dir_count += 1;
         } else {
             file_count += 1;
-            total_size += file.size;
+            total_size = total_size
+                .checked_add(file.size)
+                .ok_or_else(|| anyhow::anyhow!("removal size overflow"))?;
         }
     }
 
@@ -63,7 +109,7 @@ pub(crate) fn confirm_removal(files: &[commands::remove::FileToRemove]) -> Resul
         println!(
             "  {} {}{}",
             if file.is_dir { "DIR:" } else { "FILE:" },
-            file.path.display(),
+            terminal_path(&file.path),
             if !file.is_dir && file.size > 0 {
                 format!(" ({})", format_bytes(file.size as f64))
             } else {
@@ -81,7 +127,7 @@ pub(crate) fn confirm_remote_removal(paths: &[crate::core::remote::RemotePath]) 
     }
     println!("\nThe following remote paths will be removed:");
     for r in paths {
-        println!("  REMOTE: {}", r.display());
+        println!("  REMOTE: {}", terminal_text(&r.display()));
     }
     prompt_yes_no("\nDo you want to proceed?")
 }

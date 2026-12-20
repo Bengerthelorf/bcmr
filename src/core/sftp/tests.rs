@@ -533,3 +533,155 @@ async fn cancelling_a_blocked_request_closes_stdin_kills_child_and_poisons_the_s
         .expect("cancelled subsystem child must exit promptly")
         .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_window_roundtrip_preserves_offsets_beyond_one_window() {
+    let root = tempfile::tempdir().unwrap();
+    let Some(mut client) = native_client(root.path(), false).await else {
+        return;
+    };
+    let data: Vec<u8> = (0..(MAX_IO_LEN * 39 + 11))
+        .map(|i| (i % 241) as u8)
+        .collect();
+    let handle = client
+        .open(
+            "window",
+            flags::READ | flags::WRITE | flags::CREATE | flags::EXCLUSIVE,
+            &Attrs::default(),
+        )
+        .await
+        .unwrap();
+    for requests in [1, 2, 32, 128] {
+        client.requests = requests;
+        client.read_requests = requests;
+        client.next_id = u32::MAX - 2;
+        client.write_window(&handle, 0, &data).await.unwrap();
+        let mut read = Vec::new();
+        while read.len() < data.len() {
+            let chunk = client
+                .read_window(&handle, read.len() as u64, MAX_WINDOW_LEN)
+                .await
+                .unwrap();
+            assert!(!chunk.is_empty());
+            assert!(chunk.len() <= MAX_IO_LEN * requests);
+            read.extend_from_slice(&chunk);
+        }
+        assert_eq!(read, data);
+        assert!(client
+            .read_window(&handle, data.len() as u64, 2 * MAX_IO_LEN)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(client.read_window(&handle, u64::MAX, 2).await.is_err());
+        assert!(client.write_window(&handle, u64::MAX, &data).await.is_err());
+    }
+    client.close(&handle).await.unwrap();
+    assert_eq!(std::fs::read(root.path().join("window")).unwrap(), data);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn short_window_returns_a_contiguous_prefix_and_invalid_eof_terminates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut client) = native_client(tmp.path(), false).await else {
+        return;
+    };
+    client.read_requests = 4;
+    let data = client
+        .assemble_window(
+            MAX_IO_LEN * 3,
+            vec![
+                Reply::Data(vec![1; MAX_IO_LEN]),
+                Reply::Data(vec![2; 10]),
+                Reply::Data(vec![3; 120]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(data.len(), MAX_IO_LEN + 10);
+    assert_eq!(&data[MAX_IO_LEN..], &[2; 10]);
+    assert_eq!(client.read_requests, 1);
+    assert!(client.is_usable());
+    let eof = Reply::Status(StatusError {
+        code: StatusCode::Eof,
+        message: String::new(),
+    });
+    assert!(client
+        .assemble_window(MAX_IO_LEN * 2, vec![eof, Reply::Data(vec![1])])
+        .is_err());
+    assert!(!client.is_usable());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn window_status_failure_drains_all_replies_before_reuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("input"), b"intact").unwrap();
+    let Some(mut client) = native_client(tmp.path(), true).await else {
+        return;
+    };
+    client.requests = 4;
+    let handle = client
+        .open("input", flags::READ, &Attrs::default())
+        .await
+        .unwrap();
+    assert!(client
+        .write_window(&handle, 0, &vec![7; MAX_IO_LEN * 4])
+        .await
+        .is_err());
+    assert_eq!(client.read(&handle, 0, 6).await.unwrap(), b"intact");
+    client.close(&handle).await.unwrap();
+    assert!(client.is_usable());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_window_reaps_only_its_subsystem_and_disables_reuse() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("input"), b"intact").unwrap();
+    let Some(mut client) = native_client(tmp.path(), false).await else {
+        return;
+    };
+    client.read_requests = 4;
+    let handle = client
+        .open("input", flags::READ, &Attrs::default())
+        .await
+        .unwrap();
+    // This is our own isolated test subprocess. Pause it before submitting
+    // the request to make the cancellation deterministic.
+    let pid = client.child.id().unwrap() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        client.read_window(&handle, 0, 4 * MAX_IO_LEN),
+    )
+    .await
+    .is_err());
+    assert!(!client.is_usable());
+    assert!(client.stdin.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(2), client.child.wait())
+        .await
+        .expect("cancelled subsystem must exit")
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metadata_windows_keep_order_and_drain_a_missing_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a"), b"first").unwrap();
+    std::fs::write(tmp.path().join("b"), b"second").unwrap();
+    let Some(mut client) = native_client(tmp.path(), false).await else {
+        return;
+    };
+    for requests in [1, 2, 32] {
+        client.requests = requests;
+        client.next_id = u32::MAX;
+        let [first, second] = client.lstats(["a", "b"]).await.unwrap();
+        assert_eq!((first.size, second.size), (Some(5), Some(6)));
+        let [b, a] = client.realpaths(["b", "a"]).await.unwrap();
+        assert!(a.ends_with(b"/a") && b.ends_with(b"/b"));
+        assert!(client.lstats(["not-present", "a", "b"]).await.is_err());
+        assert_eq!(client.stat("a", true).await.unwrap().size, Some(5));
+    }
+}

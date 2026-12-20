@@ -4,10 +4,16 @@ use crate::core::atomic_file::AtomicFile;
 use crate::core::error::BcmrError;
 use crate::core::protocol::Message;
 
-use super::{FileTransfer, ServeClient};
+use super::{DownloadEvent, FileTransfer, ServeClient, UploadEvent};
 
 pub struct ServeClientPool {
     clients: Vec<ServeClient>,
+}
+
+enum StripeHash {
+    Return,
+    Verify,
+    Skip,
 }
 
 impl ServeClientPool {
@@ -16,14 +22,55 @@ impl ServeClientPool {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<ServeClient, BcmrError>>,
     {
-        if n == 0 {
-            return Err(BcmrError::InvalidInput("pool size must be >= 1".into()));
-        }
+        Self::validate_size(n)?;
         let futures: Vec<_> = (0..n).map(|_| connector()).collect();
         let clients = futures::future::try_join_all(futures).await?;
         Ok(Self { clients })
     }
 
+    fn validate_size(n: usize) -> Result<(), BcmrError> {
+        if !(1..=crate::core::MAX_PARALLELISM).contains(&n) {
+            return Err(BcmrError::InvalidInput(format!(
+                "pool size must be >= 1 and <= {}",
+                crate::core::MAX_PARALLELISM
+            )));
+        }
+        Ok(())
+    }
+
+    /// Only for CLI preflight. Keep successful sessions if the peer has a
+    /// connection limit. Never retry a request that could have written data.
+    #[allow(dead_code)]
+    pub(crate) async fn connect_available(
+        target: &str,
+        caps: u8,
+        n: usize,
+        direct: bool,
+    ) -> Result<Self, BcmrError> {
+        Self::validate_size(n)?;
+        let attempts = (0..n).map(|_| async {
+            if direct {
+                ServeClient::connect_direct_with_caps(target, caps).await
+            } else {
+                ServeClient::connect_with_caps(target, caps).await
+            }
+        });
+        let mut clients = Vec::with_capacity(n);
+        let mut last_failure = None;
+        for attempt in futures::future::join_all(attempts).await {
+            match attempt {
+                Ok(client) => clients.push(client),
+                Err(error) if error.prohibits_fallback() => return Err(error),
+                Err(error) => last_failure = Some(error),
+            }
+        }
+        if clients.is_empty() {
+            return Err(last_failure.expect("a nonempty pool was requested"));
+        }
+        Ok(Self { clients })
+    }
+
+    #[allow(dead_code)] // Public library API. The CLI uses the progress-aware or adaptive variant.
     pub async fn connect_with_caps(
         ssh_target: &str,
         caps: u8,
@@ -32,6 +79,7 @@ impl ServeClientPool {
         Self::build(n, || ServeClient::connect_with_caps(ssh_target, caps)).await
     }
 
+    #[allow(dead_code)] // Public library API. The CLI uses the progress-aware or adaptive variant.
     pub async fn connect_direct_with_caps(
         ssh_target: &str,
         caps: u8,
@@ -55,6 +103,12 @@ impl ServeClientPool {
         Self::build(n, ServeClient::connect_local).await
     }
 
+    /// Aim for at least 16 MiB per SSH-negotiated direct connection.
+    /// Kept separate from the public explicit-range API.
+    pub(crate) fn stripe_limit(size: u64) -> usize {
+        (size / (16 * 1024 * 1024)).clamp(1, crate::core::MAX_PARALLELISM as u64) as usize
+    }
+
     pub fn len(&self) -> usize {
         self.clients.len()
     }
@@ -62,6 +116,11 @@ impl ServeClientPool {
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.clients.is_empty()
+    }
+
+    #[allow(dead_code)] // Used by the command binary's verified staging batches.
+    pub(crate) fn members_mut(&mut self) -> &mut [ServeClient] {
+        &mut self.clients
     }
 
     pub fn first_mut(&mut self) -> &mut ServeClient {
@@ -76,6 +135,7 @@ impl ServeClientPool {
         self.clients[0].mkdir(path).await
     }
 
+    #[allow(dead_code)]
     pub async fn pipelined_put_files_striped<FChunk, FComplete>(
         &mut self,
         files: Vec<FileTransfer>,
@@ -87,6 +147,26 @@ impl ServeClientPool {
         FChunk: Fn(u64) + Send + Sync + Clone + 'static,
         FComplete: Fn(usize, &Path, u64) + Send + Sync + Clone + 'static,
     {
+        self.put_files_observed(
+            files,
+            overwrite,
+            move |_, _, _, event| {
+                if let UploadEvent::Chunk(delta) = event {
+                    on_chunk(delta);
+                }
+            },
+            on_complete,
+        )
+        .await
+    }
+
+    pub(crate) async fn put_files_observed(
+        &mut self,
+        files: Vec<FileTransfer>,
+        overwrite: bool,
+        observe: impl Fn(usize, &Path, u64, UploadEvent) + Send + Sync + Clone + 'static,
+        on_complete: impl Fn(usize, &Path, u64) + Send + Sync + Clone,
+    ) -> Result<Vec<[u8; 32]>, BcmrError> {
         let n_files = files.len();
         if n_files == 0 {
             return Ok(Vec::new());
@@ -95,27 +175,27 @@ impl ServeClientPool {
 
         let buckets = balanced_transfer_buckets(files, n_clients);
 
-        let futs = self.clients.iter_mut().take(n_clients).zip(buckets).map(
-            |(client, (indices, bucket_files))| {
-                let on_chunk_c = on_chunk.clone();
-                let on_complete_c = on_complete.clone();
-                let indices_for_cb = indices.clone();
+        let futs = self
+            .clients
+            .iter_mut()
+            .take(n_clients)
+            .zip(buckets)
+            .enumerate()
+            .map(|(slot, (client, (indices, bucket_files)))| {
+                let observe = observe.clone();
+                let on_complete = on_complete.clone();
                 async move {
                     let hashes = client
-                        .pipelined_put_files(
+                        .put_observed(
                             bucket_files,
                             overwrite,
-                            on_chunk_c,
-                            move |local_idx, path, size| {
-                                let orig_idx = indices_for_cb[local_idx];
-                                on_complete_c(orig_idx, path, size);
-                            },
+                            move |path, size, event| observe(slot, path, size, event),
+                            |local_idx, path, size| on_complete(indices[local_idx], path, size),
                         )
                         .await?;
                     Ok::<(Vec<usize>, Vec<[u8; 32]>), BcmrError>((indices, hashes))
                 }
-            },
-        );
+            });
 
         let results = futures::future::try_join_all(futs).await?;
 
@@ -169,36 +249,51 @@ impl ServeClientPool {
         FStart: Fn(usize, &Path, u64) + Send + Sync + Clone + 'static,
         FChunk: Fn(u64) + Send + Sync + Clone + 'static,
     {
-        let n_files = files.len();
-        if n_files == 0 {
+        self.get_files_observed(
+            files,
+            sync_after_each,
+            verify_before_publish,
+            overwrite,
+            move |_, index, path, size, event| match event {
+                DownloadEvent::Started => on_file_start(index, path, size),
+                DownloadEvent::Chunk { delta, position } => {
+                    debug_assert!(position <= size);
+                    on_chunk(delta);
+                }
+                DownloadEvent::Verifying | DownloadEvent::Published => {}
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn get_files_observed(
+        &mut self,
+        files: Vec<FileTransfer>,
+        sync_after_each: bool,
+        verify_before_publish: bool,
+        overwrite: bool,
+        observe: impl Fn(usize, usize, &Path, u64, DownloadEvent) + Sync,
+    ) -> Result<(), BcmrError> {
+        if files.is_empty() {
             return Ok(());
         }
-        let n_clients = self.clients.len().min(n_files);
-
-        let buckets = balanced_transfer_buckets(files, n_clients);
-
-        let futs = self.clients.iter_mut().take(n_clients).zip(buckets).map(
-            |(client, (indices, bucket_files))| {
-                let on_start_c = on_file_start.clone();
-                let on_chunk_c = on_chunk.clone();
-                async move {
-                    client
-                        .pipelined_get_files_with_overwrite(
-                            bucket_files,
-                            sync_after_each,
-                            verify_before_publish,
-                            overwrite,
-                            move |local_idx, path, size| {
-                                let orig_idx = indices[local_idx];
-                                on_start_c(orig_idx, path, size);
-                            },
-                            on_chunk_c,
-                        )
-                        .await
-                }
+        let n = self.clients.len().min(files.len());
+        let buckets = balanced_transfer_buckets(files, n);
+        let futs = self.clients.iter_mut().zip(buckets).enumerate().map(
+            |(slot, (client, (indices, files)))| {
+                let observe = &observe;
+                client.get_observed(
+                    files,
+                    sync_after_each,
+                    verify_before_publish,
+                    overwrite,
+                    n,
+                    move |local_idx, path, size, event| {
+                        observe(slot, indices[local_idx], path, size, event)
+                    },
+                )
             },
         );
-
         futures::future::try_join_all(futs).await?;
         Ok(())
     }
@@ -302,9 +397,42 @@ impl ServeClientPool {
             sync_before_publish,
             metadata,
             overwrite,
-            |_staging_path| {},
+            |_| {},
+            StripeHash::Return,
+            &|_| {},
         )
         .await
+        .map(|hash| hash.expect("requested a local hash"))
+    }
+
+    /// CLI striped download. Only publish a verified file after both the
+    /// remote whole-file hash and the local staged readback have matched.
+    #[allow(dead_code)]
+    pub(crate) async fn download_striped(
+        &mut self,
+        file: &FileTransfer,
+        sync: bool,
+        overwrite: bool,
+        verify: bool,
+        on_chunk: &(impl Fn(u64) + Sync),
+    ) -> Result<(), BcmrError> {
+        self.striped_get_file_impl(
+            &file.remote,
+            &file.local,
+            file.size,
+            sync,
+            file.metadata,
+            overwrite,
+            |_| {},
+            if verify {
+                StripeHash::Verify
+            } else {
+                StripeHash::Skip
+            },
+            on_chunk,
+        )
+        .await
+        .map(|_| ())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -327,8 +455,11 @@ impl ServeClientPool {
             None,
             true,
             before_transfer,
+            StripeHash::Return,
+            &|_| {},
         )
         .await
+        .map(|hash| hash.expect("requested a local hash"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,13 +472,26 @@ impl ServeClientPool {
         metadata: Option<crate::core::file_metadata::PortableFileMetadata>,
         overwrite: bool,
         before_transfer: F,
-    ) -> Result<[u8; 32], BcmrError>
+        hash_policy: StripeHash,
+        on_chunk: &(impl Fn(u64) + Sync),
+    ) -> Result<Option<[u8; 32]>, BcmrError>
     where
         F: FnOnce(&Path),
     {
         if self.clients.is_empty() {
             return Err(BcmrError::pool_empty());
         }
+        let original = if matches!(hash_policy, StripeHash::Skip) {
+            let info = self.first_mut().stat(remote).await?;
+            if info.2 || info.0 != remote_size {
+                return Err(BcmrError::InvalidInput(
+                    "source changed before striped GET".into(),
+                ));
+            }
+            Some(info)
+        } else {
+            None
+        };
         if let Some(parent) = local
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -374,7 +518,12 @@ impl ServeClientPool {
 
         let destination = std::sync::Arc::new(staging.try_clone_file()?);
         let remote_owned = remote.to_owned();
-        let ranges = divide_ranges(remote_size, self.clients.len());
+        let lanes = if matches!(hash_policy, StripeHash::Return) {
+            self.clients.len()
+        } else {
+            self.clients.len().min(Self::stripe_limit(remote_size))
+        };
+        let ranges = divide_ranges(remote_size, lanes);
         let futs: Vec<_> = self
             .clients
             .iter_mut()
@@ -386,7 +535,7 @@ impl ServeClientPool {
                 let remote = remote_owned.clone();
                 async move {
                     client
-                        .get_chunked_to_file(&remote, destination, offset, offset, length)
+                        .get_chunked_to_file(&remote, destination, offset, offset, length, on_chunk)
                         .await
                 }
             })
@@ -394,9 +543,29 @@ impl ServeClientPool {
         futures::future::try_join_all(futs).await?;
         drop(destination);
 
-        let hash = spawn_blake3_file_handle(staging.try_clone_file()?)
-            .await
-            .map_err(BcmrError::hash_task_join_failed)??;
+        let hash = if let Some(original) = original {
+            if self.first_mut().stat(remote).await? != original {
+                return Err(BcmrError::InvalidInput(
+                    "source changed during striped GET".into(),
+                ));
+            }
+            None
+        } else {
+            let task = spawn_blake3_file_handle(staging.try_clone_file()?);
+            let expected = if matches!(hash_policy, StripeHash::Verify) {
+                Some(self.first_mut().hash(remote, 0, None).await)
+            } else {
+                None
+            };
+            let local_hash = task.await.map_err(BcmrError::hash_task_join_failed)??;
+            if let Some(expected) = expected {
+                if local_hash != expected? {
+                    return Err(BcmrError::VerificationError(local.to_owned()));
+                }
+            }
+            Some(local_hash)
+        };
+        crate::core::interrupt::check()?;
         if let Some(metadata) = metadata {
             staging.commit_with_metadata(sync_before_publish, metadata)?;
         } else {
@@ -422,10 +591,14 @@ impl ServeClientPool {
             .await
     }
 
-    pub async fn close(mut self) -> Result<(), BcmrError> {
+    pub(crate) async fn close_in_place(&mut self) {
         let futs = self.clients.iter_mut().map(|c| c.close_in_place());
         let _ = futures::future::join_all(futs).await;
         self.clients.clear();
+    }
+
+    pub async fn close(mut self) -> Result<(), BcmrError> {
+        self.close_in_place().await;
         Ok(())
     }
 }
@@ -511,18 +684,10 @@ fn spawn_blake3_file_handle(
 }
 
 fn calculate_blake3_file(mut file: std::fs::File) -> Result<[u8; 32], BcmrError> {
-    const READ_CHUNK: usize = 4 * 1024 * 1024;
-    use std::io::{Read, Seek};
+    use std::io::Seek;
     file.rewind()?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; READ_CHUNK];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    hasher.update_reader(&mut file)?;
     Ok(*hasher.finalize().as_bytes())
 }
 

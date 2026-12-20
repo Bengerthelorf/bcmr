@@ -85,6 +85,14 @@ class SftpStageTests(unittest.TestCase):
         self.assertFalse((parent / 'result').exists(), 'replacement staging data was published')
         self.assertTrue((saved / 'result').exists())
 
+    def test_same_inode_corruption_of_both_names_fails_stream_comparison(self):
+        _, process, payload = self.paced_upload()
+        with payload.open("r+b") as stream:
+            stream.write(b"wrong")
+        error = self.assert_refused(process)
+        self.assertIn("verif", error.lower())
+        self.assertFalse((self.second / "parent/result").exists())
+
     def test_replaced_payload_is_preserved_and_never_published(self):
         parent = self.second / 'parent'
         parent.mkdir()

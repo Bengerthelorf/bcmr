@@ -1,7 +1,19 @@
 use anyhow::{bail, Context, Result};
 use std::io::IsTerminal;
+use std::path::Path;
 use std::process::Stdio;
 use tokio::process::Command;
+
+macro_rules! note {
+    ($($arg:tt)*) => {
+        if !crate::config::is_json_mode() {
+            eprintln!("{}", crate::ui::utils::terminal_text(&format!($($arg)*)));
+        }
+    };
+}
+
+mod release;
+use release::{download_release, sha256_file, shell_script};
 
 #[derive(Clone, Copy)]
 enum DeployOutcome {
@@ -27,21 +39,52 @@ pub async fn run(targets: &[String], remote_path: &str, sudo: bool) -> Result<()
             Ok(DeployOutcome::Skipped) => skipped += 1,
             Err(error) => {
                 failed += 1;
-                eprintln!("  {target}: failed: {error:#}");
+                note!("  {target}: failed: {error:#}");
             }
         }
         results.push((target, result));
     }
 
-    eprintln!("\nDeployment summary:");
-    for (target, result) in results {
-        match result {
-            Ok(DeployOutcome::Installed) => eprintln!("  {target}: installed"),
-            Ok(DeployOutcome::Skipped) => eprintln!("  {target}: skipped (already current)"),
-            Err(error) => eprintln!("  {target}: failed: {error:#}"),
+    if crate::config::is_json_mode() {
+        let hosts: Vec<_> = results
+            .iter()
+            .map(|(target, result)| match result {
+                Ok(DeployOutcome::Installed) => {
+                    serde_json::json!({"target": target, "status":"installed"})
+                }
+                Ok(DeployOutcome::Skipped) => {
+                    serde_json::json!({"target":target, "status":"skipped"})
+                }
+                Err(error) => serde_json::json!({
+                    "target":target, "status":"error", "error":format!("{error:#}"),
+                    "error_kind": crate::output::error_kind_from(error)
+                }),
+            })
+            .collect();
+        let mut output = serde_json::json!({
+            "type":"result", "command":"deploy", "operation":"deploy",
+            "schema_version":crate::ui::json::SCHEMA_VERSION,
+            "status":if failed == 0 { "success" } else { "error" },
+            "installed":installed, "skipped":skipped, "failed":failed, "targets":hosts,
+        });
+        if failed != 0 {
+            output["error"] =
+                format!("Deployment failed on {failed} of {} targets", targets.len()).into();
+            output["error_kind"] = "deployment_failed".into();
         }
+        crate::ui::json::write_line(&output)?;
+        crate::config::mark_json_terminal_emitted();
+    } else {
+        note!("Deployment summary:");
+        for (target, result) in results {
+            match result {
+                Ok(DeployOutcome::Installed) => note!("  {target}: installed"),
+                Ok(DeployOutcome::Skipped) => note!("  {target}: skipped (already current)"),
+                Err(error) => note!("  {target}: failed: {error:#}"),
+            }
+        }
+        note!("  {installed} installed, {skipped} skipped, {failed} failed");
     }
-    eprintln!("  {installed} installed, {skipped} skipped, {failed} failed");
     if failed > 0 {
         bail!("Deployment failed on {failed} of {} targets", targets.len());
     }
@@ -54,7 +97,7 @@ async fn deploy_target(
     sudo: bool,
     interactive: bool,
 ) -> Result<DeployOutcome> {
-    validate_target(target)?;
+    crate::core::ssh_options::validate_target(target)?;
     validate_path(remote_path)?;
     let remote_path = if remote_path.starts_with('~') {
         crate::core::remote::expand_remote_tilde(target, remote_path).await?
@@ -65,23 +108,25 @@ async fn deploy_target(
         format!("{}/{}", working_dir.trim_end(), remote_path)
     };
     validate_path(&remote_path)?;
-    if !remote_path.starts_with('/') {
-        bail!("could not resolve an absolute installation path: {remote_path:?}");
+    if !remote_path.starts_with('/')
+        || matches!(remote_path.rsplit('/').next(), None | Some("" | "." | ".."))
+    {
+        bail!("expected an absolute installation path with a file name: {remote_path:?}");
     }
-    eprintln!("\nDeploying bcmr to {target}:{remote_path}");
+    note!("Deploying bcmr to {target}:{remote_path}");
 
     let remote_info = ssh(target, "uname -sm").await?;
     let (remote_os, remote_arch) = parse_uname(remote_info.trim())?;
-    eprintln!("  Remote: {remote_os} {remote_arch}");
+    note!("  Remote: {remote_os} {remote_arch}");
     let expected_version = format!("bcmr {}", env!("CARGO_PKG_VERSION"));
     let current_version = probe_version(target, &remote_path).await?;
     if current_version == expected_version {
         report_installation(target, &remote_path, &current_version).await?;
-        eprintln!("  Same version at the installation path. Nothing to do.");
+        note!("  Same version at the installation path. Nothing to do.");
         return Ok(DeployOutcome::Skipped);
     }
     if !current_version.is_empty() {
-        eprintln!("  Installation path currently reports: {current_version}");
+        note!("  Installation path currently reports: {current_version}");
     }
     ssh(
         target,
@@ -95,20 +140,37 @@ async fn deploy_target(
     // Upload into a private temporary file before touching an existing binary.
     // This is also necessary for sudo: SFTP itself runs as the SSH user.
     let staging = ssh(target, "mktemp -t bcmr-deploy.XXXXXX").await?;
-    let staging = staging.trim();
+    let staging = staging.trim_end_matches(['\r', '\n']);
     validate_path(staging).context("invalid remote staging path from mktemp")?;
-    if !staging.starts_with('/') {
-        bail!("mktemp did not return an absolute remote staging path");
+    if !staging.starts_with('/')
+        || !Path::new(staging)
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"bcmr-deploy."))
+    {
+        bail!("mktemp did not return a private absolute remote staging path");
     }
     let install_result: Result<()> = async {
-        if remote_os == std::env::consts::OS && remote_arch == std::env::consts::ARCH {
-            eprintln!("  Same platform. Transferring local binary...");
-            scp_to(target, &std::env::current_exe()?, staging).await?;
+        let expected_digest = if remote_os == std::env::consts::OS
+            && remote_arch == std::env::consts::ARCH
+        {
+            note!("  Same platform. Transferring local binary...");
+            let exe = std::env::current_exe()?;
+            let (digest, ()) = tokio::try_join!(sha256_file(&exe), scp_to(target, &exe, staging))?;
+            digest
         } else {
-            eprintln!("  Cross-platform. Downloading matching GitHub release...");
-            download_release(target, remote_os, remote_arch, staging).await?;
-        }
-        install_binary(target, staging, &remote_path, sudo, interactive).await?;
+            note!("  Cross-platform. Downloading matching GitHub release...");
+            download_release(target, remote_os, remote_arch, staging).await?
+        };
+        install_binary(
+            target,
+            staging,
+            &remote_path,
+            sudo,
+            interactive,
+            &expected_digest,
+            &expected_version,
+        )
+        .await?;
         let installed_version = probe_version(target, &remote_path).await?;
         if installed_version.is_empty() {
             bail!(
@@ -136,18 +198,6 @@ async fn deploy_target(
     Ok(DeployOutcome::Installed)
 }
 
-fn validate_target(target: &str) -> Result<()> {
-    if target.is_empty()
-        || target.starts_with('-')
-        || target
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        bail!("invalid SSH target: {target:?}");
-    }
-    Ok(())
-}
-
 fn validate_path(path: &str) -> Result<()> {
     if path.is_empty() || path.chars().any(char::is_control) {
         bail!("invalid installation path: {path:?}");
@@ -170,15 +220,13 @@ async fn probe_version(target: &str, path: &str) -> Result<String> {
 }
 
 async fn report_installation(target: &str, path: &str, version: &str) -> Result<()> {
-    eprintln!("  Installed path: {path}");
-    eprintln!("  Installed version: {version}");
+    note!("  Installed path: {path}");
+    note!("  Installed version: {version}");
     let resolved = ssh(target, "command -v bcmr 2>/dev/null || true").await?;
     let resolved = resolved.trim();
     if resolved.is_empty() {
-        eprintln!("  PATH: bcmr not found on the remote's non-interactive SSH PATH.");
-        eprintln!(
-            "  Add the installation directory to the remote PATH to enable fast-path transfers."
-        );
+        note!("  PATH: bcmr not found on the remote's non-interactive SSH PATH.");
+        note!("  Add the installation directory to the remote PATH to enable fast-path transfers.");
     } else {
         let path_version = probe_version(target, resolved).await?;
         let display_version = if path_version.is_empty() {
@@ -186,11 +234,11 @@ async fn report_installation(target: &str, path: &str, version: &str) -> Result<
         } else {
             &path_version
         };
-        eprintln!("  PATH resolves to: {resolved}");
-        eprintln!("  PATH version: {display_version}");
+        note!("  PATH resolves to: {resolved}");
+        note!("  PATH version: {display_version}");
         if resolved != path {
-            eprintln!("  Warning: a different PATH entry shadows the selected installation.");
-            eprintln!(
+            note!("  Warning: a different PATH entry shadows the selected installation.");
+            note!(
                 "  To upgrade that installation, use --path {} (and --sudo if needed).",
                 shell_escape(resolved)
             );
@@ -205,28 +253,27 @@ async fn install_binary(
     path: &str,
     sudo: bool,
     interactive: bool,
+    expected_digest: &str,
+    expected_version: &str,
 ) -> Result<()> {
-    let dir = path
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .filter(|dir| !dir.is_empty())
-        .unwrap_or("/");
-    // Keep privileged operations in the same SSH/PTY session so normal
-    // per-terminal sudo authentication can be reused without retaining a password.
-    let prefix = match (sudo, interactive) {
-        (true, true) => "sudo -- ",
-        (true, false) => "sudo -n -- ",
-        (false, _) => "",
+    let mode = match (sudo, interactive) {
+        (true, true) => "interactive",
+        (true, false) => "noninteractive",
+        (false, _) => "user",
     };
-    let command = format!(
-        "{prefix}mkdir -p -- {} && {prefix}test ! -d {} && {prefix}install -m 755 -- {} {}",
-        shell_escape(dir),
-        shell_escape(path),
-        shell_escape(staging),
-        shell_escape(path)
+    // Copy to the destination filesystem first. Neither an incomplete
+    // transfer nor a candidate which fails --version may replace the live
+    // executable. The version check always runs as the SSH login user.
+    let (dir, name) = path
+        .rsplit_once('/')
+        .context("missing installation directory")?;
+    let dir = if dir.is_empty() { "/" } else { dir };
+    let command = shell_script(
+        include_str!("deploy/install.sh"),
+        &[mode, staging, dir, name, expected_digest, expected_version],
     );
     if sudo && interactive {
-        eprintln!("  Installing with sudo on {target}; enter its password in the SSH terminal if requested.");
+        note!("  Installing with sudo on {target}; enter its password in the SSH terminal if requested.");
         let status = ssh_command(target)
             .arg("-t")
             .arg("--")
@@ -246,7 +293,7 @@ async fn install_binary(
     } else {
         ssh(target, &command).await.with_context(|| {
             if sudo {
-                "non-interactive --sudo requires passwordless permission for sudo -n mkdir/test/install; rerun from a terminal to enter the remote sudo password".to_string()
+                "non-interactive --sudo requires passwordless permission for staging and publication via sudo -n. Rerun from a terminal for the native sudo prompt".to_string()
             } else {
                 format!("cannot install at {path}; use --sudo for a protected directory or --path for a user-writable location")
             }
@@ -255,83 +302,30 @@ async fn install_binary(
     }
 }
 
-async fn download_release(target: &str, os: &str, arch: &str, staging: &str) -> Result<()> {
-    let asset_name = release_asset_name(os, arch)?;
-    let url = format!(
-        "https://github.com/Bengerthelorf/bcmr/releases/download/v{}/{}",
-        env!("CARGO_PKG_VERSION"),
-        asset_name
-    );
-    let command = format!(
-        "work=$(mktemp -d -t bcmr-deploy.XXXXXX) || exit 1; \
-         trap 'rm -rf -- \"$work\"' EXIT; \
-         curl -fsSL --connect-timeout 10 --max-time 120 {} -o \"$work/archive.tar.gz\" && \
-         tar xzf \"$work/archive.tar.gz\" -C \"$work\" bcmr && \
-         cp -- \"$work/bcmr\" {}",
-        shell_escape(&url),
-        shell_escape(staging)
-    );
-    if ssh(target, &command).await.is_ok() {
-        return Ok(());
-    }
-    eprintln!("  Direct download failed. Downloading locally...");
-    let temporary = tempfile::tempdir()?;
-    let archive = temporary.path().join(&asset_name);
-    let status = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "120",
-            &url,
-            "-o",
-        ])
-        .arg(&archive)
-        .status()
-        .await?;
-    if !status.success() {
-        bail!(
-            "failed to download {asset_name} from release v{}",
-            env!("CARGO_PKG_VERSION")
-        );
-    }
-    let status = Command::new("tar")
-        .arg("xzf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(temporary.path())
-        .arg("bcmr")
-        .status()
-        .await?;
-    if !status.success() {
-        bail!("failed to extract {asset_name}");
-    }
-    scp_to(target, &temporary.path().join("bcmr"), staging).await
-}
-
 fn ssh_command(target: &str) -> Command {
     let mut command = Command::new("ssh");
+    command.kill_on_drop(true);
     command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    command.args(crate::core::transport::ssh::FRESH_SESSION_ARGS);
     command.args(crate::core::transport::ssh::SSH_LIVENESS_ARGS);
     command.args(crate::core::ssh_options::extra_args(target));
     command
 }
 
 async fn ssh(target: &str, cmd: &str) -> Result<String> {
-    let output = ssh_command(target)
-        .arg("-T")
-        .arg("--")
-        .arg(crate::core::ssh_options::destination_arg(target))
-        .arg(cmd)
-        .stdin(Stdio::null())
-        .output()
-        .await?;
+    let output = crate::core::remote::capture_metadata(
+        ssh_command(target)
+            .arg("-T")
+            .arg("--")
+            .arg(crate::core::ssh_options::destination_arg(target))
+            .arg(cmd),
+    )
+    .await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("ssh command failed on {target}: {}", stderr.trim());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    String::from_utf8(output.stdout).context("non-UTF8 SSH response")
 }
 
 async fn scp_to(target: &str, local: &std::path::Path, remote_path: &str) -> Result<()> {
@@ -339,12 +333,15 @@ async fn scp_to(target: &str, local: &std::path::Path, remote_path: &str) -> Res
     use tokio::io::AsyncWriteExt;
     let mut child = Command::new("sftp")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args(crate::core::transport::ssh::FRESH_SESSION_ARGS)
         .args(crate::core::transport::ssh::SSH_LIVENESS_ARGS)
         .args(crate::core::ssh_options::sftp_args(target))
         .args(["-b", "-", "--"])
         .arg(crate::core::ssh_options::destination_arg(target))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().context("sftp stdin unavailable")?;
     let command = format!(
@@ -352,12 +349,20 @@ async fn scp_to(target: &str, local: &std::path::Path, remote_path: &str) -> Res
         sftp_quote(&local.to_string_lossy())?,
         sftp_quote(remote_path)?
     );
-    stdin.write_all(command.as_bytes()).await?;
-    drop(stdin);
-    if !child.wait().await?.success() {
+    let stderr = child.stderr.take();
+    let (_, status, diagnostics) = tokio::try_join!(
+        async move {
+            stdin.write_all(command.as_bytes()).await?;
+            stdin.shutdown().await
+        },
+        child.wait(),
+        async { Ok(crate::core::remote::drain_diagnostics(stderr).await) },
+    )?;
+    if !status.success() {
         bail!(
-            "sftp put failed: {} -> {target}:{remote_path}",
-            local.display()
+            "sftp put failed: {} -> {target}:{remote_path}: {}",
+            local.display(),
+            diagnostics.trim()
         );
     }
     Ok(())

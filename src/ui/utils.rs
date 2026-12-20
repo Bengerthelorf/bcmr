@@ -1,4 +1,111 @@
 use crossterm::style::Color;
+use std::borrow::Cow;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub(super) use crate::core::terminal_control;
+
+/// Only for human-visible text. Preserve the original bytes for operations
+/// and the original string for JSON, which has its own escaping rules.
+pub fn terminal_text(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(terminal_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut safe = String::with_capacity(text.len());
+    for c in text.chars() {
+        if terminal_control(c) {
+            safe.extend(c.escape_default());
+        } else {
+            safe.push(c);
+        }
+    }
+    Cow::Owned(safe)
+}
+
+pub fn terminal_path(path: &std::path::Path) -> Cow<'_, str> {
+    match path.to_string_lossy() {
+        Cow::Borrowed(text) => terminal_text(text),
+        Cow::Owned(_) => Cow::Owned(terminal_text(&format!("{:?}", path.as_os_str())).into_owned()),
+    }
+}
+
+pub fn cells(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+fn take_cells(text: &str, budget: usize, from_end: bool) -> &str {
+    let mut left = budget;
+    let mut selected = 0;
+    let mut clusters = text.graphemes(true);
+    while let Some(cluster) = if from_end {
+        clusters.next_back()
+    } else {
+        clusters.next()
+    } {
+        let width = cells(cluster);
+        if width > left {
+            break;
+        }
+        left -= width;
+        selected += cluster.len();
+    }
+    if from_end {
+        &text[text.len() - selected..]
+    } else {
+        &text[..selected]
+    }
+}
+
+/// Fit text by terminal columns, retaining whole grapheme clusters.
+pub fn clip_line(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let safe = terminal_text(text);
+    if cells(&safe) <= width {
+        return safe.into_owned();
+    }
+    format!("{}…", take_cells(&safe, width - 1, false))
+}
+
+/// Preserve the basename suffix and extension on a narrow terminal.
+pub fn clip_name(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let safe = terminal_text(text);
+    if cells(&safe) <= width {
+        return safe.into_owned();
+    }
+    let suffix = take_cells(&safe, width / 2, true);
+    let prefix = take_cells(&safe, width - 1 - cells(suffix), false);
+    format!("{prefix}…{suffix}")
+}
+
+pub fn format_elapsed(duration: std::time::Duration) -> String {
+    match duration.as_millis() {
+        0 => "<1 ms".to_string(),
+        ms @ 1..=999 => format!("{ms} ms"),
+        1000..=9999 => format!("{:.2}s", duration.as_secs_f64()),
+        10000..=59999 => format!("{:.1}s", duration.as_secs_f64()),
+        _ => format_eta(duration.as_secs()),
+    }
+}
+
+pub fn compact_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut unit = 0;
+    let mut amount = bytes as f64;
+    while amount >= 1024.0 && unit + 1 < UNITS.len() {
+        unit += 1;
+        amount /= 1024.0;
+    }
+    if unit == 0 || amount >= 100.0 || amount.fract() == 0.0 {
+        format!("{amount:.0} {}", UNITS[unit])
+    } else {
+        format!("{amount:.1} {}", UNITS[unit])
+    }
+}
 
 pub fn format_bytes(bytes: f64) -> String {
     const KB: f64 = 1024.0;
@@ -31,7 +138,10 @@ pub fn format_eta(seconds: u64) -> String {
 }
 
 pub fn parse_hex_color(hex: &str) -> Color {
-    if hex.starts_with('#') && hex.len() == 7 {
+    if hex.starts_with('#')
+        && hex.len() == 7
+        && hex.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    {
         let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(255);
         let g = u8::from_str_radix(&hex[3..5], 16).unwrap_or(255);
         let b = u8::from_str_radix(&hex[5..7], 16).unwrap_or(255);
@@ -100,6 +210,33 @@ pub fn get_gradient_color(colors: &[String], progress: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_labels_are_single_line_and_unicode_cell_bounded() {
+        for text in [
+            "文档📁/数据.csv",
+            "e\u{301}cho👨‍👩‍👧‍👦.txt",
+            "a\n\r\x1b[2J\u{202e}txt",
+        ] {
+            for width in 0..22 {
+                for display in [clip_line(text, width), clip_name(text, width)] {
+                    assert!(!display.chars().any(terminal_control), "{display:?}");
+                    assert!(cells(&display) <= width, "{display:?} > {width}");
+                }
+            }
+        }
+        assert_eq!(clip_line("e\u{301}xx", 2), "e\u{301}…");
+        assert!(clip_name("原始测量数据.csv", 10).ends_with(".csv"));
+        assert_eq!(parse_hex_color("#中文"), Color::White);
+    }
+
+    #[test]
+    fn durations_do_not_round_short_operations_to_zero() {
+        use std::time::Duration;
+        assert_eq!(format_elapsed(Duration::from_micros(10)), "<1 ms");
+        assert_eq!(format_elapsed(Duration::from_millis(88)), "88 ms");
+        assert_eq!(format_elapsed(Duration::from_secs(75)), "01:15");
+    }
 
     #[test]
     fn test_format_bytes_zero() {

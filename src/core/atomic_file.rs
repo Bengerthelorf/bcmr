@@ -1301,7 +1301,7 @@ fn preserve_existing_security(
 }
 
 #[cfg(target_os = "linux")]
-fn should_preserve_existing_xattr(name: &OsStr) -> bool {
+pub(crate) fn should_preserve_existing_xattr(name: &OsStr) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
     !matches!(
@@ -1311,12 +1311,12 @@ fn should_preserve_existing_xattr(name: &OsStr) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn should_preserve_existing_xattr(_name: &OsStr) -> bool {
+pub(crate) fn should_preserve_existing_xattr(_name: &OsStr) -> bool {
     true
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn should_preserve_existing_xattr(_name: &OsStr) -> bool {
+pub(crate) fn should_preserve_existing_xattr(_name: &OsStr) -> bool {
     true
 }
 
@@ -2082,6 +2082,70 @@ impl AtomicFile {
             })?
             .try_clone()
             .map_err(BcmrError::Io)
+    }
+
+    /// Read the entry captured at preflight, never a new occupant of its path.
+    /// Existing destinations cannot be atomically replaced on every platform.
+    pub(crate) fn resume_reader(&self) -> Result<Option<File>, BcmrError> {
+        match &self.observed {
+            DestinationObservation::Missing => Ok(None),
+            #[cfg(unix)]
+            DestinationObservation::Existing(existing) => {
+                Ok(Some(existing.security_source.try_clone()?))
+            }
+            #[cfg(not(unix))]
+            DestinationObservation::Existing(_) => Err(BcmrError::InvalidInput(
+                "atomic receive cannot resume an existing file on this platform".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn confirm_existing(&self, sync: bool) -> Result<(), BcmrError> {
+        if !self.destination_matches()? {
+            return Err(BcmrError::DestinationChanged(self.destination.clone()));
+        }
+        #[cfg(unix)]
+        if sync {
+            if let Some(file) = self.resume_reader()? {
+                crate::core::io::durable_sync(&file)?;
+                crate::core::io::durable_sync_directory_handle_strict(
+                    self.parent.handle.as_file(),
+                )?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = sync;
+        Ok(())
+    }
+
+    /// Seed a private stage from a validated existing file. An interrupted
+    /// receive can discard this stage without mutating the original prefix.
+    pub(crate) async fn seed_prefix(&self, length: u64) -> Result<(), BcmrError> {
+        if length == 0 {
+            return Ok(());
+        }
+        let mut source = self
+            .resume_reader()?
+            .ok_or_else(|| BcmrError::DestinationChanged(self.destination.clone()))?;
+        let mut target = self.try_clone_file()?;
+        if source.metadata()?.len() != length {
+            return Err(BcmrError::DestinationChanged(self.destination.clone()));
+        }
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::{Read, Seek};
+            source.rewind()?;
+            target.rewind()?;
+            let n = std::io::copy(&mut source.take(length), &mut target)?;
+            if n != length {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "resume prefix shortened during staging",
+                ));
+            }
+            Ok(())
+        })
+        .await??;
+        self.confirm_existing(false)
     }
 
     fn stage_matches_path(&self) -> Result<bool, BcmrError> {

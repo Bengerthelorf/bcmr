@@ -36,6 +36,12 @@ SSH 别名与其余认证行为沿用 OpenSSH 配置。
 bcmr --config ./bcmr.toml --ssh-config ./ssh.conf copy -P 4 report.pdf storage:backup/
 ```
 
+## 连接复用与身份检查
+
+传统 SSH 请求只在同一条命令内复用私有套接字。下一次执行会重新连接，交给 OpenSSH 读取最新的 `known_hosts`、主机别名和身份配置。上一条命令的主连接可能在空闲 15 秒后才退出。可用 `BCMR_SSH_NO_MULTIPLEX=1` 关闭复用。serve 连接池、SFTP、`doctor` 和 `deploy` 都会新建独立连接。
+
+JSON、后台任务和远程补全即使继承了终端也会设置 `BatchMode=yes`。运行前请配置好可信的主机密钥和认证方式。遇到 `host_key_verification_failed` 时，先通过独立渠道确认主机身份。无法判明原因的连接错误会中止自动探测。如果已确认对端只支持 SFTP，且拒绝执行命令时返回非标准消息，可指定 `--remote-backend=sftp`。
+
 ## URI 端点与端口优先级
 
 URI 格式为 `scp://[user@]host[:port]/absolute/path`，路径始终为绝对路径。

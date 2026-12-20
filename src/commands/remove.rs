@@ -3,15 +3,107 @@ use crate::core::error::BcmrError;
 use crate::core::traversal;
 use crate::ui::display::{print_dry_run, ActionType};
 use crate::ui::runner::ProgressHandle;
+use crate::ui::utils::terminal_path;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::fs;
 
 pub struct FileToRemove {
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, u32),
+    #[cfg(unix)]
+    mtime: (i64, i64),
+    #[cfg(windows)]
+    identity: same_file::Handle,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileToRemove {
+    fn capture(path: PathBuf, metadata: &std::fs::Metadata) -> Result<Self, BcmrError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino(), metadata.mode()),
+            #[cfg(unix)]
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            #[cfg(windows)]
+            identity: crate::core::move_file::entry_handle(&path)?,
+            #[cfg(not(unix))]
+            modified: metadata.modified().ok(),
+            path,
+            is_dir: metadata.is_dir(),
+            size: if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            },
+        })
+    }
+
+    fn changed(&self) -> BcmrError {
+        BcmrError::InvalidInput(format!(
+            "refusing to remove '{}': entry changed after selection",
+            self.path.display()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    fn remove(&self) -> Result<(), BcmrError> {
+        use rustix::fs::{statat, unlinkat, AtFlags};
+        let name = self.path.file_name().ok_or_else(|| self.changed())?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = crate::core::io::open_search_directory(parent)?;
+        let actual = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
+        // Deleting selected children changes directory timestamps. Always bind
+        // the final lookup and unlink to the same parent directory descriptor.
+        if self.identity
+            != (
+                actual.st_dev as u64,
+                actual.st_ino as u64,
+                actual.st_mode as u32,
+            )
+            || (!self.is_dir && self.mtime != (actual.st_mtime as i64, actual.st_mtime_nsec as i64))
+        {
+            return Err(self.changed());
+        }
+        let flags = if self.is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        unlinkat(&dir, name, flags).map_err(std::io::Error::from)?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn remove(&self) -> Result<(), BcmrError> {
+        let metadata = self.path.symlink_metadata()?;
+        #[cfg(windows)]
+        if self.identity != crate::core::move_file::entry_handle(&self.path)? {
+            return Err(self.changed());
+        }
+        if self.is_dir != metadata.is_dir()
+            || (!self.is_dir && self.modified != metadata.modified().ok())
+        {
+            return Err(self.changed());
+        }
+        if self.is_dir {
+            std::fs::remove_dir(&self.path)?;
+        } else {
+            std::fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
 }
 
 fn validate_removal_path(path: &Path) -> Result<(), BcmrError> {
@@ -101,6 +193,7 @@ fn check_removes_sync(
     excludes: Vec<regex::Regex>,
 ) -> std::result::Result<Vec<FileToRemove>, BcmrError> {
     let mut files_to_remove = Vec::new();
+    let may_overlap = paths.len() > 1;
 
     for path in &paths {
         if !traversal::is_excluded(path, &excludes) {
@@ -139,40 +232,22 @@ fn check_removes_sync(
                         path.display()
                     )));
                 }
-                files_to_remove.push(FileToRemove {
-                    path: path.to_path_buf(),
-                    is_dir: true,
-                    size: 0,
-                });
+                files_to_remove.push(FileToRemove::capture(path, &md)?);
                 continue;
             }
 
-            if recursive {
-                for entry in removal_entries(&path, &excludes)? {
-                    let entry_path = entry.path();
-                    let ft = entry.file_type();
-
-                    let size = if ft.is_file() {
-                        entry.metadata()?.len()
-                    } else {
-                        0
-                    };
-                    files_to_remove.push(FileToRemove {
-                        path: entry_path.to_path_buf(),
-                        is_dir: ft.is_dir(),
-                        size,
-                    });
-                }
+            for entry in removal_entries(&path, &excludes)? {
+                let metadata = entry.metadata()?;
+                files_to_remove.push(FileToRemove::capture(entry.into_path(), &metadata)?);
             }
         } else {
-            files_to_remove.push(FileToRemove {
-                path: path.to_path_buf(),
-                is_dir: false,
-                size: if md.is_file() { md.len() } else { 0 },
-            });
+            files_to_remove.push(FileToRemove::capture(path, &md)?);
         }
     }
-
+    if may_overlap {
+        let mut selected = std::collections::HashSet::new();
+        files_to_remove.retain(|entry| selected.insert(entry.path.clone()));
+    }
     Ok(files_to_remove)
 }
 
@@ -193,16 +268,7 @@ pub async fn check_removes(
     .await?
 }
 
-async fn confirm_remove(
-    path: &Path,
-    is_dir: bool,
-    restore_raw: bool,
-) -> std::result::Result<bool, BcmrError> {
-    use crossterm::{
-        cursor::{Hide, Show},
-        execute,
-        terminal::{disable_raw_mode, enable_raw_mode},
-    };
+async fn confirm_remove(path: &Path, is_dir: bool) -> Result<bool, BcmrError> {
     use std::io::{self, IsTerminal, Write};
 
     if !io::stdin().is_terminal() {
@@ -212,28 +278,13 @@ async fn confirm_remove(
     }
 
     let mut stdout = io::stdout();
-    if restore_raw {
-        let _ = disable_raw_mode();
-        let _ = execute!(stdout, Show);
-    }
-
     print!(
         "Remove {} '{}'? (y/N) ",
         if is_dir { "directory" } else { "file" },
-        path.display()
+        crate::ui::utils::terminal_path(path)
     );
     stdout.flush()?;
-
-    let mut input = String::new();
-    let result = io::stdin().read_line(&mut input);
-
-    if restore_raw {
-        let _ = enable_raw_mode();
-        let _ = execute!(stdout, Hide);
-    }
-
-    result?;
-    Ok(input.trim().eq_ignore_ascii_case("y") || input.trim().eq_ignore_ascii_case("yes"))
+    crate::app::prompts::read_consent(true)
 }
 
 async fn report_progress(size: u64, test_mode: &TestMode, callback: &(impl Fn(u64) + Send + Sync)) {
@@ -256,11 +307,12 @@ async fn report_progress(size: u64, test_mode: &TestMode, callback: &(impl Fn(u6
                 }
             }
         }
-        TestMode::None | TestMode::CorruptBeforeFinalize => {
+        TestMode::None => {
             callback(size);
         }
         #[cfg(feature = "test-support")]
-        TestMode::TruncateSourceAfterSnapshot
+        TestMode::CorruptBeforeFinalize
+        | TestMode::TruncateSourceAfterSnapshot
         | TestMode::TruncateSourceAfterSnapshotDelay
         | TestMode::TruncateSourceAfterSnapshotSpeedLimit
         | TestMode::TruncateSourceAfterStageWrite
@@ -277,178 +329,109 @@ async fn report_progress(size: u64, test_mode: &TestMode, callback: &(impl Fn(u6
     }
 }
 
-pub async fn remove_path(
-    path: &Path,
-    _is_dir: bool,
-    cli: &Commands,
-    excludes: &[regex::Regex],
-    progress: ProgressHandle,
-    progress_callback: impl Fn(u64) + Send + Sync,
-    on_new_file: impl Fn(&str, u64) + Send + Sync,
-) -> std::result::Result<(), BcmrError> {
-    let test_mode = cli.get_test_mode();
-    if traversal::is_excluded(path, excludes) {
-        return Ok(());
-    }
-    validate_removal_path(path)?;
-    let selected = removal_entry_path(path);
-    let path = selected.as_path();
-    let interactive = cli.is_interactive() && !cli.is_force() && !cli.is_yes() && !cli.is_dry_run();
-    let verbose = cli.is_verbose() && !cli.is_quiet() && !crate::config::is_json_mode();
-
-    let uses_tui = crate::ui::progress::renderer_kind(
-        crate::commands::remote_copy::progress_mode(cli),
-        cli.is_quiet() || interactive,
-        crate::config::is_json_mode(),
-    ) == crate::ui::progress::RendererKind::Tui;
-    let file_name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let md = match path.symlink_metadata() {
-        Ok(m) => m,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && cli.is_force() => {
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    if md.is_dir() && cli.is_dir_only() {
-        if interactive && !confirm_remove(path, true, uses_tui).await? {
-            return Ok(());
-        }
-        on_new_file(&file_name, 0);
-        if cli.is_dry_run() {
-            print_dry_run(ActionType::Remove, &path.to_string_lossy(), None);
+pub fn print_removal_plan(selection: &[FileToRemove]) -> Result<(), BcmrError> {
+    for entry in selection {
+        crate::core::interrupt::check()?;
+        if crate::config::is_json_mode() {
+            crate::ui::json::emit_path_plan(
+                "remove",
+                &entry.path,
+                None,
+                if entry.is_dir { "directory" } else { "entry" },
+                (!entry.is_dir).then_some(entry.size),
+            )?;
         } else {
-            // A directory can gain children after the empty-directory check or
-            // while the user is confirming. -d never authorizes traversing it.
-            fs::remove_dir(path).await?;
-        }
-        progress.inc_items_processed();
-        if verbose && !cli.is_dry_run() {
-            println!("removed {}", path.display());
-        }
-    } else if md.is_dir() && cli.is_recursive() {
-        on_new_file(&file_name, 0);
-
-        for entry in removal_entries(path, excludes)? {
-            let entry_path = entry.path();
-            let ft = entry.file_type();
-
-            let size = if ft.is_file() {
-                entry.metadata()?.len()
-            } else {
-                0
-            };
-
-            if interactive && !confirm_remove(entry_path, ft.is_dir(), uses_tui).await? {
-                continue;
-            }
-
-            let entry_name = entry_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-
-            on_new_file(&entry_name, size);
-
-            if !cli.is_dry_run() {
-                if ft.is_dir() {
-                    if let Err(e) = fs::remove_dir(entry_path).await {
-                        // Exclusions and interactive skips intentionally leave
-                        // children behind; keeping the parent is the expected
-                        // outcome, not an error.
-                        if e.kind() != std::io::ErrorKind::DirectoryNotEmpty {
-                            return Err(e.into());
-                        }
-                        progress.inc_items_processed();
-                        continue;
-                    }
-                } else {
-                    fs::remove_file(entry_path).await?;
-                }
-            } else {
-                print_dry_run(ActionType::Remove, &entry_path.to_string_lossy(), None);
-            }
-
-            if ft.is_file() {
-                report_progress(size, &test_mode, &progress_callback).await;
-            }
-
-            progress.inc_items_processed();
-
-            if verbose && !cli.is_dry_run() {
-                println!("removed {}", entry_path.display());
-            }
-        }
-    } else if md.is_dir() {
-        return Err(BcmrError::InvalidInput(format!(
-            "Cannot remove '{}': Is a directory (use -r for recursive removal)",
-            path.display()
-        )));
-    } else {
-        if interactive && !confirm_remove(path, false, uses_tui).await? {
-            return Ok(());
-        }
-        if cli.is_dry_run() {
-            print_dry_run(ActionType::Remove, &path.to_string_lossy(), None);
-            return Ok(());
-        }
-
-        let size = if md.is_file() { md.len() } else { 0 };
-        on_new_file(&file_name, size);
-
-        if size > 0 {
-            report_progress(size, &test_mode, &progress_callback).await;
-        }
-
-        fs::remove_file(path).await?;
-        progress.inc_items_processed();
-
-        if verbose {
-            println!("removed {}", path.display());
+            print_dry_run(
+                ActionType::Remove,
+                &crate::ui::utils::terminal_path(&entry.path),
+                None,
+            )?;
         }
     }
-
     Ok(())
 }
 
-type FileCallback = Box<dyn Fn(&str, u64) + Send + Sync>;
-
 pub async fn remove_paths(
-    paths: &[PathBuf],
+    selection: &[FileToRemove],
     cli: &Commands,
-    excludes: &[regex::Regex],
+    has_excludes: bool,
     progress: ProgressHandle,
-    progress_callback: impl Fn(u64) + Send + Sync + Clone + 'static,
-    on_new_file: FileCallback,
-    total_items: usize,
-) -> std::result::Result<(), BcmrError> {
-    progress.set_total_items(total_items);
-
-    for path in paths {
-        remove_path(
-            path,
-            path.is_dir(),
-            cli,
-            excludes,
-            progress.clone(),
-            progress_callback.clone(),
-            &*on_new_file,
-        )
-        .await?;
+) -> Result<(), BcmrError> {
+    if cli.is_dry_run() {
+        return print_removal_plan(selection);
     }
-
+    let test_mode = cli.get_test_mode();
+    let interactive = cli.is_interactive() && !cli.is_force() && !cli.is_yes() && !cli.is_dry_run();
+    let verbose = cli.is_verbose() && !crate::config::is_json_mode();
+    progress.set_total_items(selection.len());
+    for entry in selection {
+        crate::core::interrupt::check()?;
+        let path = &entry.path;
+        if interactive && !confirm_remove(path, entry.is_dir).await? {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        progress.set_current_file(&name, entry.size);
+        crate::core::interrupt::check()?;
+        match entry.remove() {
+            Ok(()) => {}
+            Err(BcmrError::Io(error))
+                if cli.is_force() && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue
+            }
+            Err(BcmrError::Io(error))
+                if entry.is_dir
+                    && !cli.is_dir_only()
+                    && (interactive || has_excludes)
+                    && error.kind() == std::io::ErrorKind::DirectoryNotEmpty =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        }
+        progress.inc_items_processed();
+        if entry.size > 0 {
+            report_progress(entry.size, &test_mode, &|size| progress.inc_current(size)).await;
+        }
+        if verbose {
+            println!("removed {}", terminal_path(path.as_ref()));
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_removal_path;
+    use super::{check_removes_sync, validate_removal_path};
+    use std::fs;
+
+    #[test]
+    fn recursive_removal_never_expands_the_confirmed_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("tree");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("shown"), b"shown").unwrap();
+        let plan = check_removes_sync(vec![dir.clone()], true, false, false, vec![]).unwrap();
+        fs::write(dir.join("later"), b"not confirmed").unwrap();
+        assert_eq!(plan.len(), 2);
+        plan[0].remove().unwrap();
+        assert!(plan[1].remove().is_err());
+        assert_eq!(fs::read(dir.join("later")).unwrap(), b"not confirmed");
+    }
+
+    #[test]
+    fn removal_rejects_replacement_after_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("approved");
+        fs::write(&path, b"before").unwrap();
+        let plan = check_removes_sync(vec![path.clone()], false, false, false, vec![]).unwrap();
+        fs::rename(&path, temp.path().join("original")).unwrap();
+        fs::write(&path, b"racing").unwrap();
+        assert!(plan[0].remove().is_err());
+        assert_eq!(fs::read(path).unwrap(), b"racing");
+    }
+
     use std::path::Path;
 
     #[test]

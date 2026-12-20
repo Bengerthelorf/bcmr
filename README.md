@@ -16,7 +16,7 @@
 
 <br>
 
-![Demo](img/demo.gif)
+![BCMR downloading four files in parallel under the command, then leaving one verified result](img/inline.svg)
 
 <br>
 
@@ -28,64 +28,60 @@ Installation, shell integration, CLI reference, configuration, and more.
 
 ---
 
-## What bcmr does that `cp` and `scp` don't
+## Choose the guarantees you need
 
-**Integrity you can trust, by default.** Every copy streams through
-BLAKE3 during the write, not as a separate post-pass. `--verify`
-promotes this to a full 2-pass checksum round-trip; without it you
-still get block-by-block verification of the published resume prefix
-against both the current source and destination. `cp` and `scp` don't
-hash at all; `rsync --checksum` is opt-in and rescans the whole file.
+```sh
+bcmr copy -rn project backup/             # inspect the selection
+bcmr copy -rV project backup/             # verify regular-file contents
+bcmr check -rV project backup/            # include files with unchanged mtimes
+bcmr copy --json -V report host:archive/  # one final result for the command
+```
 
-**Crash-safe resume out of the box.** Interrupt a `bcmr copy`
-(Ctrl-C, laptop closes, network drops) and run the same command
-again — it finds the session file, re-verifies its contiguous
-checkpoint prefix, and picks up where proof stops. No `--partial --append-verify`
-incantation; safe resume is the default when the tool can prove
-it's safe.
+- **Integrity.** Set `-V` for BLAKE3 readback verification. The default copy
+  allows filesystem fast paths. Default recursive `check` can trust matching
+  size and mtime. Use `check -rV` when content equality matters.
+- **Recovery.** Choose `-C` to reuse validated checkpoints when available or
+  `-s` to hash an existing prefix. BCMR may copy again if it lacks proof.
+  Local `copy --append` without `-V` or `-s` trusts size alone. Use it only
+  for a prefix you independently trust.
+- **Publication.** Transfers stage regular files before replacing a destination.
+  `--sync` requests durable publication on supported routes. An incompatible
+  route fails explicitly. A multi-file copy or move can leave completed files
+  after an error. `-f` cannot resolve competing source names.
+- **Remote work.** SSH is the default. Compatible peers can use `bcmr serve`
+  with optional direct encrypted TCP. The CLI can also stream through the SSH
+  shell or use the SFTP subsystem. See [transfer backends](docs/transfer-backends.md).
+- **Automation.** `--json` keeps the command in the foreground. Only
+  `--background` submits a job. Inspect the final result and exit status,
+  including after `bcmr status ID --watch --json`. See the [Agent contract](docs/ablation/json-schema.md)
+  and [JSON Schema](docs/ablation/bcmr-events.schema.json).
 
-**One CLI, local or SSH.** `bcmr copy a.txt /b/` and
-`bcmr copy a.txt user@host:/b/` are the same command with the same
-flags — no `cp` / `scp` / `rsync` context switch. When both sides
-have bcmr it runs a native protocol over SSH (optionally with an
-AES-256-GCM direct-TCP data plane that bypasses SSH's single-stream
-crypto ceiling); otherwise it falls back to scp transparently.
+BCMR deduplication works on whole 4 MiB blocks. For rolling deltas or archive
+semantics, check the requirements of the source and destination filesystems.
+On local Unix copies, explicit `-p` applies ordinary source permissions and
+can broaden a private destination's mode. See [local permissions](docs/local-remote-semantics.md).
+Portable `-p` covers permissions and timestamps. Source ACLs, hardlink topology
+and arbitrary extended attributes are outside this cross-host guarantee.
 
-**Built for humans and agents.** `--json` emits foreground NDJSON
-without changing execution semantics. Add `--background` explicitly
-when work must survive terminal close; the job log lives in the platform
-data directory reported by the submission event, and `bcmr status <id>` classifies it as
-`scanning` / `running` / `done` / `failed` / `interrupted`.
-
-### When to reach for `rsync` instead
-
-bcmr isn't a delta-sync engine. If you re-upload 3 MB of a 100 GB
-file and want only those 3 MB on the wire, use `rsync --inplace` —
-its rolling checksum does byte-level delta. bcmr's content-addressed
-dedup matches whole 4 MiB blocks and pays off when you re-upload
-whole artifacts. bcmr also doesn't yet preserve ACLs, BSD flags,
-or hardlink graphs that `rsync -a` captures — mode, mtime, and
-xattrs are covered.
-
-The [Internals — Non-Goal: Rolling-Checksum Delta-Sync](https://app.snaix.homes/bcmr/internals/no-rolling-checksum)
-page has the full reasoning for why delta-sync isn't on the
-roadmap. For the measurements behind the capability claims above,
-see the [Internals](https://app.snaix.homes/bcmr/internals/) index.
-
----
+[Run the benchmarks on your link](bench/README.md) · [Initial review timings (M4)](bench/results/2026-12-macos-arm64.json) · [Inline comparison (M2)](bench/results/2026-12-macos-m2-inline.json)
 
 ## Highlights
 
-- 📊 **Progress Display** — Capability-aware `auto`, explicit TUI / inline / plain modes, and clean log or pipe fallback
-- 🔄 **Resume & Verify** — Crash-safe resume with session files and contiguous source/destination block proof. BLAKE3 inline hashing for 2-pass verified copy
-- 🌐 **Remote Copy (SSH)** — Upload and download via SSH. Binary `bcmr serve` protocol for fast transfers when both sides have bcmr, automatic fallback to legacy SCP
-- 🗜️ **Wire Compression** — `--compress={auto,zstd,lz4,none}`: per-block Zstd / LZ4 negotiated in the serve handshake, ~5× bandwidth on source-code text, auto-skip on incompressible blocks
-- 🧠 **Content-Addressed Dedup** — uploads ≥ 16 MiB exchange block hashes first; the server only asks for blocks it doesn't already have in its local CAS. `BCMR_CAS_CAP_MB` bounds disk usage via LRU
-- ⚡ **Parallel by Default** — `-j/--jobs` for local multi-file concurrency (default `min(CPU, 8)`); `-P/--parallel` for independent SSH connections; reflink (CoW), `copy_file_range`, `clonefile` on the kernel fast paths
-- 🏷️ **Attribute Preservation** — `-p` carries mode, mtime, and extended attributes (Linux + macOS)
-- 🛡️ **Safe Operations** — Dry-run preview, overwrite prompts, regex exclusions, atomic writes with durable fsync (`F_FULLFSYNC` on macOS)
-- 🤖 **AI-Agent Friendly** — Foreground `--json` NDJSON by default; explicit `--background` jobs survive terminal close and expose `scanning`/`running`/`done`/`failed`/`interrupted` through `bcmr status`
-- 🎨 **Configurable** — Custom color gradients, bar characters, border styles via TOML config
+- [Inline progress](docs/progress-display.md) stays below your command. Short jobs
+  leave only a result. Longer jobs show the backend, rate and ETA, with active
+  files when copying in parallel. `tui` is an alias of `inline`. `auto` falls
+  back to a plain summary in pipes. `off` hides progress, not confirmations.
+  `--json` selects structured events independently.
+- `bcmr status ID --watch` follows a background job in the same inline
+  display. Ctrl+C stops watching without cancelling the job. Use
+  `--progress=plain` to replay the log line by line.
+- `-j` controls local file workers (default up to 8). `-P` limits remote
+  parallelism (default 4). Both accept 1–128. SFTP uses a separate bounded
+  window of 32 requests. `BCMR_SFTP_REQUESTS=1` selects serial I/O.
+- Serve peers can negotiate Zstd or LZ4 compression and content-addressed
+  deduplication. `--bandwidth-limit` shares a payload budget across workers.
+- Dry runs, overwrite prompts, source-relative exclusions and link handling
+  use the selected file tree. See [local and remote behavior](docs/local-remote-semantics.md).
 
 ## Install
 
@@ -104,33 +100,21 @@ brew upgrade Bengerthelorf/tap/bcmr
 
 Use Homebrew for upgrades; `bcmr update --check` can still check release availability. The built-in updater preserves Homebrew ownership and directs managed installations back to brew.
 
-### Install Script (macOS / Linux)
+### Install script (macOS / Linux)
 
-```bash
-curl -fsSL https://app.snaix.homes/bcmr/install.sh | bash
-```
+Run `bash install.sh` from a reviewed checkout. The installer verifies the
+download against the selected release's `sha256sums.txt`. The checksum list
+comes from the same channel as the artifact and cannot independently
+authenticate its publisher.
 
-If the documentation site is unavailable, use the repository’s installer:
+### Windows and Cargo
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Bengerthelorf/bcmr/main/install.sh | bash
-```
+With a Rust toolchain installed, use the following command. For a prebuilt
+Windows ZIP, compare `Get-FileHash -Algorithm SHA256` with the matching filename
+and digest in the release manifest before extraction.
 
-### Windows
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Programs\bcmr"
-Invoke-WebRequest https://github.com/Bengerthelorf/bcmr/releases/latest/download/bcmr-x86_64-windows.zip -OutFile "$env:TEMP\bcmr.zip"
-Expand-Archive "$env:TEMP\bcmr.zip" -DestinationPath $dir -Force
-# then add $dir to PATH, or use: cargo install bcmr
-```
-
-ARM64 builds ship as `bcmr-aarch64-windows.zip`.
-
-### Cargo
-
-```bash
-cargo install bcmr
+```sh
+cargo install bcmr --locked
 ```
 
 ### Pre-built Binaries
@@ -164,22 +148,22 @@ bcmr remove -i file1.txt file2.txt    # interactive
 bcmr copy -r -n projects/ backup/
 
 # Resume interrupted copy
-bcmr copy -C large_file.iso /backup/
+bcmr copy -CV large_file.iso /backup/
 
 # Remote copy via SSH
 bcmr copy local.txt user@host:/remote/
 bcmr copy user@host:/remote/file.txt ./
 
-# Parallel SCP transfers (4 workers)
+# Parallel SSH transfers
 bcmr copy -P 4 *.bin user@host:/backup/
 bcmr copy -P 8 -r project/ user@host:/backup/
 
 # Check differences between source and destination
-bcmr check -r src/ dst/
+bcmr check -rV src/ dst/
 
 # JSON output for AI agents / scripts
 bcmr copy --json -r src/ dst/         # streaming NDJSON progress
-bcmr check --json -r src/ dst/        # structured diff output
+bcmr check --json -rV src/ dst/        # structured diff output
 bcmr copy --background --json -r src/ dst/  # detached job descriptor + log
 ```
 
@@ -206,20 +190,17 @@ update_check = "off"     # "off" (default, no network), "quiet", or "notify"
 style = "auto"          # "auto", "tui", "inline", "plain", or "off"
 
 [progress.theme]
-bar_gradient = ["#CABBE9", "#7E6EAC"]
-bar_complete_char = "█"
-bar_incomplete_char = "░"
-border_color = "#9E8BCA"
-
-[progress.layout]
-box_style = "rounded"    # "rounded", "double", "heavy", "single"
+bar_gradient = ["#A78AF5", "#CDBDFF"]
+bar_complete_char = "━"
+bar_incomplete_char = "─"
+border_color = "#596078"
 
 [copy]
-reflink = "auto"         # "auto" or "never"
-sparse = "auto"          # "auto" or "never"
+reflink = "auto"         # "auto", "force", or "disable" ("never" also works)
+sparse = "auto"          # "auto", "force", or "disable" ("never" also works)
 
 [scp]
-parallel_transfers = 4   # default number of parallel SCP workers
+parallel_transfers = 4   # default number of parallel SSH workers
 compression = "auto"     # "auto", "force", or "off"
 ```
 
@@ -233,8 +214,8 @@ bcmr stands on the shoulders of work that defined what "file
 transfer over SSH" should feel like:
 
 - **[mscp](https://github.com/upa/mscp)** (GPL-3.0) — the
-  parallel-SSH-connections pattern that lets `bcmr serve
-  --parallel N` scale past scp's single-stream crypto ceiling
+  parallel-SSH-connections pattern that lets `bcmr copy
+  -P N` scale past scp's single-stream crypto ceiling
   (see [Experiment 19](https://app.snaix.homes/bcmr/internals/wire-protocol)).
   bcmr's implementation is an independent reimplementation of
   the concept in Rust, **not a derivative work** — no code was

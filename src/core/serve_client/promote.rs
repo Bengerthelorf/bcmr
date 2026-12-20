@@ -17,33 +17,31 @@ fn auth_hello_mac(session_key: &[u8; 32], nonce: &[u8; 32]) -> blake3::Hash {
 }
 
 async fn ssh_target_uses_proxyjump(target: &str) -> bool {
-    let target = target.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let Ok(out) = std::process::Command::new("ssh")
-            .arg("-G")
-            .args(crate::core::ssh_options::extra_args(&target))
-            .arg(crate::core::ssh_options::destination_arg(&target))
-            .output()
-        else {
-            return false;
-        };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout.lines().any(|line| {
-            let mut it = line.split_whitespace();
-            matches!(
-                (it.next(), it.next()),
-                (Some("proxyjump"), Some(v)) if v != "none"
-            )
-        })
-    })
+    let mut command = tokio::process::Command::new("ssh");
+    command
+        .arg("-G")
+        .args(crate::core::ssh_options::extra_args(target))
+        .arg(crate::core::ssh_options::destination_arg(target));
+    let Ok(Some((output, _))) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::core::ssh_options::bounded_ssh_output(command),
+    )
     .await
-    .unwrap_or(false)
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output).lines().any(|line| {
+        let mut it = line.split_whitespace();
+        matches!((it.next(), it.next()), (Some("proxyjump"), Some(v)) if v != "none")
+    })
 }
 
 impl ServeClient {
     pub async fn connect_direct_with_caps(ssh_target: &str, caps: u8) -> Result<Self, BcmrError> {
-        let spawn = ssh_transport::spawn_remote(ssh_target).await?;
-        Self::promote_to_direct_tcp(spawn, caps, Some(ssh_target)).await
+        ssh_transport::handshake(ssh_target, |spawn| {
+            Self::promote_to_direct_tcp(spawn, caps, Some(ssh_target))
+        })
+        .await
     }
 
     pub(super) async fn promote_to_direct_tcp(
@@ -65,8 +63,14 @@ impl ServeClient {
 
         let control_caps = match protocol::read_message(&mut spawn.stdout).await? {
             Some(Message::Welcome {
-                caps: server_caps, ..
+                version: PROTOCOL_VERSION,
+                caps: server_caps,
             }) => server_caps,
+            Some(Message::Welcome { version, .. }) => {
+                return Err(BcmrError::InvalidInput(format!(
+                    "incompatible serve protocol {version}, expected {PROTOCOL_VERSION}"
+                )))
+            }
             Some(Message::Error { message }) => return Err(BcmrError::InvalidInput(message)),
             Some(other) => {
                 return Err(BcmrError::InvalidInput(format!(
@@ -135,6 +139,7 @@ impl ServeClient {
                 )));
             }
         };
+        stream.set_nodelay(true)?;
         let (tcp_reader, tcp_writer) = stream.into_split();
 
         drop(spawn.stdin);
@@ -167,17 +172,27 @@ impl ServeClient {
             remote_paths: ssh_target.map(super::paths::RemotePaths::new),
         };
 
-        let nonce = client
-            .recv_expect("AuthChallenge", |m| match m {
-                Message::AuthChallenge { nonce } => Ok(nonce),
-                other => Err(other),
-            })
-            .await?;
-        let mac = *auth_hello_mac(&session_key, &nonce).as_bytes();
-        client.send(&Message::AuthHello { mac }).await?;
-        client
-            .handshake_with_key(caps | CAP_AEAD, Some(&session_key))
-            .await?;
+        // Once the direct channel is reached, any authentication or
+        // negotiation error must be terminal, including a premature EOF.
+        let authenticate = async {
+            let nonce = client
+                .recv_expect("AuthChallenge", |m| match m {
+                    Message::AuthChallenge { nonce } => Ok(nonce),
+                    other => Err(other),
+                })
+                .await?;
+            let mac = *auth_hello_mac(&session_key, &nonce).as_bytes();
+            client.send(&Message::AuthHello { mac }).await?;
+            client
+                .handshake_with_key(caps | CAP_AEAD, Some(&session_key))
+                .await
+        };
+        tokio::time::timeout(DIRECT_TCP_DIAL_TIMEOUT, authenticate)
+            .await
+            .map_err(|_| BcmrError::CryptoFailure("direct authentication timed out".into()))?
+            .map_err(|error| {
+                BcmrError::CryptoFailure(format!("direct authentication failed: {error}"))
+            })?;
         Ok(client)
     }
 }

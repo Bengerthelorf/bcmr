@@ -2,9 +2,35 @@ use crate::core::error::BcmrError;
 use std::path::Path;
 use walkdir::{DirEntry, WalkDir};
 
+pub type LocalInventory =
+    std::sync::Arc<std::collections::HashMap<std::path::PathBuf, Vec<DirEntry>>>;
+
+pub fn transfer_walk<'a>(
+    root: &'a Path,
+    recursive: bool,
+    skip_root: bool,
+    no_deref: bool,
+    excludes: &'a [regex::Regex],
+    selection: Option<&'a LocalInventory>,
+) -> Box<dyn Iterator<Item = Result<DirEntry, BcmrError>> + Send + 'a> {
+    let skip = usize::from(skip_root);
+    let Some(trees) = selection else {
+        return Box::new(copy_walk(root, recursive, skip, no_deref, excludes));
+    };
+    match trees.get(root) {
+        Some(entries) if no_deref => Box::new(entries.iter().skip(skip).cloned().map(Ok)),
+        _ => Box::new(std::iter::once(Err(BcmrError::SourceChanged(
+            root.to_owned(),
+        )))),
+    }
+}
+
 /// Match a selected source spelling and its lexical source ancestors.
 /// Destination names and canonical link targets are deliberately not matched.
 pub fn is_copy_excluded(root: &Path, path: &Path, excludes: &[regex::Regex]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
     let relative = path.strip_prefix(root).unwrap_or(path);
     if root
         .ancestors()
@@ -25,6 +51,9 @@ pub fn is_copy_excluded(root: &Path, path: &Path, excludes: &[regex::Regex]) -> 
 
 /// Remote paths always use '/', including on Windows clients.
 pub fn is_remote_entry_excluded(root: &str, relative: &str, excludes: &[regex::Regex]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
     let matches = |name: &str| excludes.iter().any(|pattern| pattern.is_match(name));
     let mut ancestor = root.trim_end_matches('/');
     while !ancestor.is_empty() {
@@ -61,11 +90,59 @@ pub fn copy_walk(
     no_deref: bool,
     excludes: &[regex::Regex],
 ) -> impl Iterator<Item = Result<DirEntry, BcmrError>> {
-    let collect = || -> Result<Vec<DirEntry>, BcmrError> {
+    if excludes.is_empty() {
+        return copy_walk_unfiltered(root, recursive, min_depth, no_deref);
+    }
+    copy_walk_selected(root, recursive, min_depth, no_deref, |path| {
+        is_copy_excluded(root, path, excludes)
+    })
+}
+
+/// Without pruning, one sorted walk can reuse directory entries and check
+/// cycles only when it encounters links. Keep the preflight guarantee that
+/// a traversal error is returned before any entry from that root.
+pub(crate) fn copy_walk_unfiltered(
+    root: &Path,
+    recursive: bool,
+    min_depth: usize,
+    no_deref: bool,
+) -> std::vec::IntoIter<Result<DirEntry, BcmrError>> {
+    let mut entries = Vec::new();
+    let mut walk = WalkDir::new(root)
+        .follow_root_links(false)
+        .follow_links(!no_deref)
+        .sort_by_file_name();
+    if !recursive {
+        walk = walk.max_depth(1);
+    }
+    for item in walk {
+        match item {
+            Ok(entry) if entry.depth() >= min_depth => entries.push(Ok(entry)),
+            Ok(_) => {}
+            Err(error) => return vec![Err(error.into())].into_iter(),
+        }
+    }
+    entries.into_iter()
+}
+
+/// The comparison command inspects two physical trees using the same
+/// source-relative rules. Prune before opening an excluded directory or link.
+pub(crate) fn copy_walk_selected(
+    root: &Path,
+    recursive: bool,
+    min_depth: usize,
+    no_deref: bool,
+    excluded: impl Fn(&Path) -> bool,
+) -> std::vec::IntoIter<Result<DirEntry, BcmrError>> {
+    let collect = || -> Result<Vec<Result<DirEntry, BcmrError>>, BcmrError> {
         let mut entries = Vec::new();
-        let mut pending = vec![(root.to_path_buf(), 0usize, Vec::<std::path::PathBuf>::new())];
-        while let Some((path, depth, mut ancestors)) = pending.pop() {
-            if is_copy_excluded(root, &path, excludes) {
+        // The stack is depth-first, so siblings share the same active
+        // ancestry. Keep it once instead of cloning every path for each child.
+        let mut ancestors = Vec::new();
+        let mut pending = vec![(root.to_path_buf(), 0usize)];
+        while let Some((path, depth)) = pending.pop() {
+            ancestors.truncate(depth);
+            if excluded(&path) {
                 continue;
             }
             // WalkDir supplies a DirEntry whose metadata agrees with our link
@@ -94,24 +171,27 @@ pub fn copy_walk(
                         .collect::<std::io::Result<Vec<_>>>()?;
                     children.sort();
                     for child in children.into_iter().rev() {
-                        pending.push((child, depth + 1, ancestors.clone()));
+                        pending.push((child, depth + 1));
                     }
                 }
             }
             if depth >= min_depth {
-                entries.push(entry);
+                entries.push(Ok(entry));
             }
         }
         Ok(entries)
     };
     match collect() {
-        Ok(entries) => entries.into_iter().map(Ok).collect::<Vec<_>>(),
+        Ok(entries) => entries,
         Err(error) => vec![Err(error)],
     }
     .into_iter()
 }
 
 pub fn is_excluded(path: &Path, excludes: &[regex::Regex]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
     let path_str = path.to_string_lossy();
     excludes.iter().any(|re| re.is_match(&path_str))
 }

@@ -1,0 +1,343 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bcmr JSON v1",
+  "description": "One JSON value on stdout. Validate each NDJSON line separately. A status list is one array. Older jobs can contain unversioned events.",
+  "oneOf": [
+    { "type": "array", "items": { "$ref": "#/$defs/job" } },
+    {
+      "type": "object",
+      "required": ["schema_version"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "command": { "type": "string" },
+        "operation": { "type": "string" },
+        "error": { "type": "string" },
+        "error_kind": { "type": "string" },
+        "backend": { "type": "string" },
+        "destination": { "type": "string" },
+        "destination_bytes_hex": { "$ref": "#/$defs/pathBytes" },
+        "path": { "type": "string" },
+        "path_bytes_hex": { "$ref": "#/$defs/pathBytes" },
+        "target_index": { "$ref": "#/$defs/count" },
+        "targets_total": { "$ref": "#/$defs/count" },
+        "bytes_done": { "$ref": "#/$defs/count" },
+        "bytes_total": { "$ref": "#/$defs/count" },
+        "bytes_skipped": { "$ref": "#/$defs/count" },
+        "bytes_transferred": { "$ref": "#/$defs/count" },
+        "items_done": { "$ref": "#/$defs/count" },
+        "items_total": { "$ref": "#/$defs/count" }
+      },
+      "if": { "required": ["status"], "properties": { "status": { "const": "error" } } },
+      "then": { "required": ["error", "error_kind"], "not": { "required": ["verified"] } },
+      "oneOf": [
+        { "$ref": "#/$defs/submitted" },
+        { "$ref": "#/$defs/progress" },
+        { "$ref": "#/$defs/plan" },
+        { "$ref": "#/$defs/target" },
+        { "$ref": "#/$defs/result" },
+        { "$ref": "#/$defs/check" },
+        { "$ref": "#/$defs/job" },
+        { "$ref": "#/$defs/watch" },
+        { "$ref": "#/$defs/logCleanup" },
+        { "$ref": "#/$defs/deploy" },
+        { "$ref": "#/$defs/doctor" },
+        { "$ref": "#/$defs/inspect" },
+        { "$ref": "#/$defs/update" }
+      ]
+    }
+  ],
+  "$defs": {
+    "pathBytes": { "type": "string", "pattern": "^(?:[0-9a-f]{2})+$" },
+    "count": { "type": "integer", "minimum": 0 },
+    "jobId": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+    "fileCommand": { "enum": ["copy", "move", "remove"] },
+    "entryState": { "enum": ["matches_initial", "absent", "unconfirmed"] },
+    "outcome": { "enum": ["success", "error"] },
+    "submitted": {
+      "required": ["type", "command", "job_id", "pid", "log"],
+      "properties": {
+        "type": { "const": "submitted" },
+        "command": { "$ref": "#/$defs/fileCommand" },
+        "job_id": { "$ref": "#/$defs/jobId" },
+        "pid": { "type": "integer", "minimum": 1 },
+        "log": { "type": "string" }
+      }
+    },
+    "progress": {
+      "required": ["type", "command", "operation", "phase", "scanning", "files_found", "bytes_done", "bytes_total", "bytes_skipped", "bytes_transferred", "percent", "speed_bps", "file", "file_size", "file_progress", "items_done"],
+      "properties": {
+        "type": { "const": "progress" },
+        "command": { "$ref": "#/$defs/fileCommand" },
+        "phase": { "enum": ["scanning", "running", "finalizing"] },
+        "fallback": { "type": "boolean" },
+        "scanning": { "type": "boolean" },
+        "files_found": { "$ref": "#/$defs/count" },
+        "percent": { "type": "number", "minimum": 0, "maximum": 100 },
+        "speed_bps": { "$ref": "#/$defs/count" },
+        "eta_secs": { "$ref": "#/$defs/count" },
+        "file": { "type": "string" },
+        "file_size": { "$ref": "#/$defs/count" },
+        "file_progress": { "$ref": "#/$defs/count" },
+        "verification": { "enum": ["pending", "verifying"] },
+        "active_count": { "$ref": "#/$defs/count" },
+        "active_files": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": ["slot", "file", "file_size", "file_progress", "speed_bps", "bytes_skipped"],
+            "properties": {
+              "slot": { "$ref": "#/$defs/count" },
+              "file": { "type": "string" },
+              "file_size": { "$ref": "#/$defs/count" },
+              "file_progress": { "$ref": "#/$defs/count" },
+              "speed_bps": { "$ref": "#/$defs/count" },
+              "bytes_skipped": { "$ref": "#/$defs/count" },
+              "verifying": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "plan": {
+      "required": ["type", "command", "action", "path", "kind"],
+      "properties": {
+        "type": { "const": "plan" },
+        "command": { "$ref": "#/$defs/fileCommand" },
+        "action": { "type": "string" },
+        "file_size": { "$ref": "#/$defs/count" },
+        "kind": { "type": "string" }
+      }
+    },
+    "target": {
+      "required": ["type", "command", "index", "targets_total", "destination", "status"],
+      "properties": {
+        "type": { "const": "target" },
+        "command": { "enum": ["copy", "move"] },
+        "index": { "$ref": "#/$defs/count" },
+        "status": { "$ref": "#/$defs/outcome" }
+      }
+    },
+    "result": {
+      "required": ["type", "operation", "status", "duration_secs", "bytes_done", "bytes_total", "bytes_transferred"],
+      "properties": {
+        "type": { "const": "result" },
+        "command": { "$ref": "#/$defs/fileCommand" },
+        "status": { "$ref": "#/$defs/outcome" },
+        "duration_secs": { "type": "number", "minimum": 0 },
+        "avg_speed_bps": { "$ref": "#/$defs/count" },
+        "dry_run": { "type": "boolean" },
+        "verification_requested": { "type": "boolean" },
+        "verified": { "const": true },
+        "file_state": {
+          "type": "object",
+          "required": ["source", "destination"],
+          "properties": {
+            "source": { "$ref": "#/$defs/entryState" },
+            "destination": { "$ref": "#/$defs/entryState" }
+          }
+        },
+        "items_planned": { "$ref": "#/$defs/count" },
+        "bytes_planned": { "$ref": "#/$defs/count" },
+        "bytes_reflinked": { "$ref": "#/$defs/count" },
+        "bytes_renamed": { "$ref": "#/$defs/count" },
+        "reflink_count": { "$ref": "#/$defs/count" },
+        "directories_prepared": { "$ref": "#/$defs/count" },
+        "remote_operands": { "$ref": "#/$defs/count" },
+        "bytes_complete": { "type": "boolean" },
+        "targets_attempted": { "$ref": "#/$defs/count" },
+        "targets_failed": { "$ref": "#/$defs/count" },
+        "fallback_reasons": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["command"] },
+          "then": { "required": ["dry_run", "verification_requested"] },
+          "else": { "properties": { "status": { "const": "error" } } }
+        },
+        {
+          "if": { "required": ["verified"] },
+          "then": { "properties": { "verification_requested": { "const": true }, "dry_run": { "const": false } } }
+        },
+        {
+          "if": { "required": ["file_state"] },
+          "then": {
+            "required": ["command", "backend"],
+            "properties": {
+              "status": { "const": "error" },
+              "command": { "enum": ["copy", "move"] },
+              "backend": { "const": "local" },
+              "dry_run": { "const": false }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "status": { "const": "success" } } },
+          "then": { "required": ["avg_speed_bps"] }
+        }
+      ]
+    },
+    "diff": {
+      "type": "object",
+      "required": ["path", "is_dir"],
+      "properties": {
+        "path": { "type": "string" },
+        "path_bytes_hex": { "$ref": "#/$defs/pathBytes" },
+        "is_dir": { "type": "boolean" },
+        "size": { "$ref": "#/$defs/count" },
+        "src_size": { "$ref": "#/$defs/count" },
+        "dst_size": { "$ref": "#/$defs/count" }
+      }
+    },
+    "check": {
+      "required": ["command", "status", "in_sync", "summary"],
+      "properties": {
+        "command": { "const": "check" },
+        "status": { "$ref": "#/$defs/outcome" },
+        "in_sync": { "type": "boolean" },
+        "comparison": { "enum": ["auto", "metadata", "checksum"] },
+        "added": { "type": "array", "items": { "$ref": "#/$defs/diff" } },
+        "modified": { "type": "array", "items": { "$ref": "#/$defs/diff" } },
+        "missing": { "type": "array", "items": { "$ref": "#/$defs/diff" } },
+        "summary": {
+          "type": "object",
+          "required": ["added", "modified", "missing", "total_bytes", "hashed_files", "metadata_matches", "size_only_matches"],
+          "patternProperties": { "^(added|modified|missing|total_bytes|hashed_files|metadata_matches|size_only_matches)$": { "$ref": "#/$defs/count" } }
+        }
+      },
+      "if": { "properties": { "status": { "const": "success" } } },
+      "then": { "required": ["comparison"] },
+      "else": { "properties": { "in_sync": { "const": false } } }
+    },
+    "job": {
+      "type": "object",
+      "required": ["schema_version", "command", "job_id", "state", "latest"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "command": { "const": "status" },
+        "job_id": { "$ref": "#/$defs/jobId" },
+        "state": { "enum": ["scanning", "running", "done", "failed", "interrupted"] },
+        "latest": { "type": ["object", "null"] }
+      }
+    },
+    "watch": {
+      "required": ["command", "type", "status", "pid"],
+      "properties": {
+        "command": { "const": "status" },
+        "type": { "const": "watch" },
+        "status": { "const": "writer_dead" },
+        "pid": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "logCleanup": {
+      "required": ["command", "action", "removed"],
+      "properties": {
+        "command": { "const": "status" },
+        "action": { "enum": ["gc", "rm"] },
+        "removed": { "oneOf": [{ "$ref": "#/$defs/count" }, { "const": true }] },
+        "job_id": { "$ref": "#/$defs/jobId" },
+        "scope": { "const": "all" }
+      }
+    },
+    "deploy": {
+      "required": ["type", "command", "operation", "status", "installed", "skipped", "failed", "targets"],
+      "properties": {
+        "type": { "const": "result" },
+        "command": { "const": "deploy" },
+        "operation": { "const": "deploy" },
+        "status": { "$ref": "#/$defs/outcome" },
+        "installed": { "$ref": "#/$defs/count" },
+        "skipped": { "$ref": "#/$defs/count" },
+        "failed": { "$ref": "#/$defs/count" },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["target", "status"],
+            "properties": { "target": { "type": "string" }, "status": { "enum": ["installed", "skipped", "error"] } },
+            "if": { "properties": { "status": { "const": "error" } } },
+            "then": { "required": ["error", "error_kind"] }
+          }
+        }
+      }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["label", "status", "detail"],
+        "properties": {
+          "label": { "type": "string" },
+          "detail": { "type": "string" },
+          "recommend": { "type": "string" },
+          "status": { "enum": ["ok", "warn", "fail"] }
+        }
+      }
+    },
+    "doctor": {
+      "required": ["command", "ok", "bcmr_version", "local", "hosts"],
+      "properties": {
+        "command": { "const": "doctor" },
+        "ok": { "type": "boolean" },
+        "bcmr_version": { "type": "string" },
+        "local": { "$ref": "#/$defs/diagnostics" },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["host", "checks"],
+            "properties": { "host": { "type": "string" }, "checks": { "$ref": "#/$defs/diagnostics" } }
+          }
+        }
+      }
+    },
+    "inspect": {
+      "required": ["command", "path"],
+      "oneOf": [
+        {
+          "required": ["entries"],
+          "properties": {
+            "command": { "const": "ls" },
+            "entries": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name", "type", "size"],
+                "properties": { "name": { "type": "string" }, "type": { "enum": ["file", "directory"] }, "size": { "$ref": "#/$defs/count" } }
+              }
+            }
+          }
+        },
+        {
+          "required": ["size", "type"],
+          "properties": { "command": { "const": "stat" }, "size": { "$ref": "#/$defs/count" }, "type": { "enum": ["file", "directory"] } }
+        },
+        {
+          "required": ["bytes", "human"],
+          "properties": { "command": { "const": "du" }, "bytes": { "$ref": "#/$defs/count" }, "human": { "type": "string" } }
+        },
+        {
+          "required": ["hash", "algo"],
+          "properties": { "command": { "const": "hash" }, "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "algo": { "const": "blake3" } }
+        }
+      ]
+    },
+    "update": {
+      "required": ["type", "command", "status", "operation", "current_version"],
+      "properties": {
+        "type": { "const": "result" },
+        "command": { "const": "update" },
+        "operation": { "enum": ["update", "update_check"] },
+        "status": { "const": "success" },
+        "current_version": { "type": "string" },
+        "latest_version": { "type": "string" },
+        "previous_version": { "type": "string" },
+        "updated": { "type": "boolean" },
+        "update_available": { "type": "boolean" }
+      },
+      "if": { "properties": { "operation": { "const": "update" } } },
+      "then": { "required": ["previous_version", "updated"] },
+      "else": { "required": ["latest_version", "update_available"] }
+    }
+  }
+}

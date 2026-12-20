@@ -3,22 +3,26 @@ use crate::core::error::BcmrError;
 use crate::core::io as durable_io;
 use crate::core::session::{Session, CHECKPOINT_INTERVAL_BLOCKS, COPY_BLOCK_SIZE};
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::AsyncWriteExt;
+#[cfg(feature = "test-support")]
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
-use crate::commands::copy::{destination_parent, AtomicStaging, CommitPolicy};
+#[cfg(unix)]
+use crate::commands::copy::destination_parent;
+use crate::commands::copy::{AtomicStaging, CommitPolicy};
 
 pub struct FinalizeParams<'a> {
-    pub write_target: &'a Path,
+    pub progress: Option<&'a crate::ui::runner::FileProgress>,
     pub dst: &'a Path,
     pub src: &'a Path,
-    pub expected_file_size: u64,
+    pub source_metadata: &'a std::fs::Metadata,
     pub staging: Option<AtomicStaging>,
     pub commit_policy: &'a CommitPolicy,
     pub sync: bool,
     pub preserve: bool,
-    pub source_times: Option<(filetime::FileTime, filetime::FileTime)>,
     pub verify: bool,
     pub inline_src_hash: Option<blake3::Hash>,
+    #[cfg(feature = "test-support")]
     pub corrupt_before_verify: bool,
 }
 
@@ -26,80 +30,78 @@ pub async fn finalize(
     dst_file: tokio::fs::File,
     mut p: FinalizeParams<'_>,
 ) -> Result<(), BcmrError> {
-    let mut stage_file = Some(dst_file);
-    let mut preserved_readonly = None;
-    let prepare = async {
-        let actual_len = stage_file
-            .as_ref()
-            .ok_or_else(|| {
-                BcmrError::InvalidInput("atomic finalization requires an open staging file".into())
-            })?
-            .metadata()
-            .await?
-            .len();
-        if actual_len < p.expected_file_size {
-            return Err(BcmrError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "staged copy ended at {actual_len} bytes; source snapshot was {} bytes",
-                    p.expected_file_size
-                ),
-            )));
-        }
-        if actual_len > p.expected_file_size {
-            return Err(BcmrError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "staged copy grew to {actual_len} bytes; source snapshot was {} bytes",
-                    p.expected_file_size
-                ),
-            )));
-        }
-        if p.corrupt_before_verify {
-            // Test-only fault injection must close the writer before reopening
-            // the stage, which also exercises Windows handle discipline.
-            drop(stage_file.take());
-            let mut stage = tokio::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(p.write_target)
-                .await?;
-            let mut first_byte = [0u8; 1];
-            stage.read_exact(&mut first_byte).await?;
-            stage.seek(SeekFrom::Start(0)).await?;
-            first_byte[0] ^= 0xff;
-            stage.write_all(&first_byte).await?;
-            stage.sync_data().await?;
-        }
-        if p.verify {
-            // verify_copy removes its second argument on a mismatch.  This must
-            // remain the private stage, never the pre-existing final destination.
-            super::copy::verify_copy(p.src, p.write_target, p.inline_src_hash).await?;
-        }
-        if p.preserve {
-            preserved_readonly =
-                super::copy::preserve_staging_attributes(p.src, p.write_target).await?;
-            if let Some((atime, mtime)) = p.source_times {
-                filetime::set_file_times(p.write_target, atime, mtime)?;
-            }
-        }
-        if p.sync {
-            if let Some(ref stage_file) = stage_file {
-                durable_io::durable_sync_async(stage_file).await?;
-            }
-        }
-        Ok::<(), BcmrError>(())
-    }
-    .await;
-    drop(stage_file);
-    prepare?;
-
-    let staging = p.staging.take().ok_or_else(|| {
+    let mut stage_file = dst_file;
+    let mut staging = p.staging.take().ok_or_else(|| {
         BcmrError::InvalidInput("atomic finalization requires a staging file".into())
     })?;
-    staging.commit(p.dst, p.commit_policy, preserved_readonly)?;
+    stage_file.flush().await?;
+    let actual_len = stage_file.metadata().await?.len();
+    if actual_len < p.source_metadata.len() {
+        return Err(BcmrError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "staged copy ended at {actual_len} bytes; source snapshot was {} bytes",
+                p.source_metadata.len()
+            ),
+        )));
+    }
+    if actual_len > p.source_metadata.len() {
+        return Err(BcmrError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "staged copy grew to {actual_len} bytes; source snapshot was {} bytes",
+                p.source_metadata.len()
+            ),
+        )));
+    }
+    #[cfg(feature = "test-support")]
+    if p.corrupt_before_verify {
+        // Never reopen an untrusted name, even in a fault-injection build.
+        let mut stage = tokio::fs::File::from_std(staging.try_clone_file()?);
+        stage.seek(SeekFrom::Start(0)).await?;
+        let mut first_byte = [0u8; 1];
+        stage.read_exact(&mut first_byte).await?;
+        stage.seek(SeekFrom::Start(0)).await?;
+        first_byte[0] ^= 0xff;
+        stage.write_all(&first_byte).await?;
+        stage.sync_data().await?;
+    }
+    if p.verify {
+        let _verification = p
+            .progress
+            .and_then(crate::ui::runner::FileProgress::verifying);
+        super::copy::verify_copy(p.src, p.dst, staging.try_clone_file()?, p.inline_src_hash)
+            .await?;
+    }
+    let preserved_readonly = if p.preserve {
+        staging.validate_stage()?;
+        super::copy::preserve_staging_attributes(
+            p.src,
+            &staging.try_clone_file()?,
+            p.source_metadata,
+        )?
+    } else {
+        None
+    };
     if p.sync {
-        durable_io::fsync_dir_async(destination_parent(p.dst)).await;
+        durable_io::durable_sync_async(&stage_file).await?;
+    }
+    drop(stage_file);
+    crate::core::interrupt::check()?;
+
+    #[cfg(unix)]
+    let parent = p
+        .sync
+        .then(|| std::fs::File::open(destination_parent(p.dst)))
+        .transpose()?;
+    super::copy::revalidate_source_snapshot(p.src, p.source_metadata)?;
+    staging.commit(p.dst, p.commit_policy, preserved_readonly)?;
+    #[cfg(unix)]
+    if let Some(directory) = parent {
+        tokio::task::spawn_blocking(move || {
+            durable_io::durable_sync_directory_handle_strict(&directory)
+        })
+        .await??;
     }
 
     Session::remove(p.src, p.dst);
@@ -170,30 +172,6 @@ pub struct StreamingCopyParams {
     pub need_src_hash: bool,
 }
 
-pub async fn streaming_copy(
-    src_file: &mut tokio::fs::File,
-    dst_file: &mut tokio::fs::File,
-    session: &mut Option<Session>,
-    params: StreamingCopyParams,
-    callback: &(impl Fn(u64) + Send + Sync + Clone + 'static),
-) -> Result<Option<blake3::Hash>, BcmrError> {
-    // dup fds into std handles so the whole copy loop runs under one
-    // spawn_blocking — tokio::fs would dispatch per-read/-write, costing
-    // ~1024 pool bounces per 2 GB (≈6× slowdown observed on Linux NVMe).
-    let src_std = src_file.try_clone().await?.into_std().await;
-    let dst_std = dst_file.try_clone().await?.into_std().await;
-    let session_in = session.take();
-    let cb = callback.clone();
-
-    let join = tokio::task::spawn_blocking(move || {
-        streaming_copy_sync(src_std, dst_std, session_in, params, cb)
-    });
-
-    let (returned_session, hash) = join.await??;
-    *session = returned_session;
-    Ok(hash)
-}
-
 fn persist_checkpoint_with<SyncFn, SaveFn>(
     dst_file: &std::fs::File,
     session: &Session,
@@ -218,23 +196,66 @@ fn persist_checkpoint(dst_file: &std::fs::File, session: &Session) -> Result<(),
     persist_checkpoint_with(dst_file, session, durable_io::durable_sync, Session::save)
 }
 
-fn streaming_copy_sync(
-    src_file: std::fs::File,
-    dst_file: std::fs::File,
-    session: Option<Session>,
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sparse_probe(
+    metadata: &std::fs::Metadata,
+    params: &StreamingCopyParams,
+) -> impl FnMut(&mut std::fs::File, u64) -> std::io::Result<u64> {
+    use rustix::fs::{seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+
+    let end = metadata.len();
+    let mut enabled = params.start_offset == 0
+        && params.expected_remaining == end
+        && !params.need_src_hash
+        && !matches!(params.sparse_mode, SparseMode::Never)
+        && end >= 8 * 1024 * 1024
+        && metadata.blocks().saturating_mul(512) < end - end / 4
+        && !crate::core::bandwidth::is_enabled();
+    move |file, offset| {
+        if !enabled {
+            return Ok(0);
+        }
+        match seek(&*file, SeekFrom::Data(offset)) {
+            Ok(next) if (offset..=end).contains(&next) => Ok(next - offset),
+            Err(rustix::io::Errno::NXIO) if file.metadata()?.len() == end => Ok(end - offset),
+            _ => {
+                enabled = false;
+                seek(&*file, SeekFrom::Start(offset))?;
+                Ok(0)
+            }
+        }
+    }
+}
+
+pub(super) fn streaming_copy(
+    mut src_file: std::fs::File,
+    mut dst_file: std::fs::File,
+    metadata: &std::fs::Metadata,
     params: StreamingCopyParams,
     callback: impl Fn(u64) + Send + Sync,
-) -> Result<(Option<Session>, Option<blake3::Hash>), BcmrError> {
+) -> Result<(std::fs::File, Option<blake3::Hash>), BcmrError> {
+    use std::io::{Seek, SeekFrom};
+    if params.start_offset > 0 {
+        src_file.seek(SeekFrom::Start(params.start_offset))?;
+        dst_file.seek(SeekFrom::Start(params.start_offset))?;
+    }
     #[cfg(target_os = "linux")]
     let source_fd = {
         use std::os::unix::io::AsRawFd;
         src_file.as_raw_fd()
     };
-
-    streaming_copy_sync_from_reader(
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let probe = sparse_probe(metadata, &params);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let probe = {
+        let _ = metadata;
+        |_: &mut std::fs::File, _: u64| Ok(0)
+    };
+    let (_, hash) = streaming_copy_sync_from_reader(
         src_file,
-        dst_file,
-        session,
+        &mut dst_file,
+        None,
         params,
         callback,
         move |source_end| {
@@ -250,16 +271,19 @@ fn streaming_copy_sync(
             #[cfg(not(target_os = "linux"))]
             let _ = source_end;
         },
-    )
+        probe,
+    )?;
+    Ok((dst_file, hash))
 }
 
 fn streaming_copy_sync_from_reader<R, Progress, ReleaseSource>(
     mut src_file: R,
-    mut dst_file: std::fs::File,
+    dst_file: &mut std::fs::File,
     mut session: Option<Session>,
     params: StreamingCopyParams,
     callback: Progress,
     mut release_source: ReleaseSource,
+    mut probe: impl FnMut(&mut R, u64) -> std::io::Result<u64>,
 ) -> Result<(Option<Session>, Option<blake3::Hash>), BcmrError>
 where
     R: std::io::Read,
@@ -277,8 +301,8 @@ where
         need_src_hash,
     } = params;
 
-    let mut buffer =
-        vec![0u8; (COPY_BLOCK_SIZE as usize).min(crate::core::bandwidth::chunk_size())];
+    let capacity = expected_remaining.min(COPY_BLOCK_SIZE) as usize;
+    let mut buffer = vec![0u8; capacity.min(crate::core::bandwidth::chunk_size())];
     let mut pending_hole = 0u64;
     let mut src_hasher = need_src_hash.then(blake3::Hasher::new);
     let mut block_hasher = session.as_ref().map(|_| blake3::Hasher::new());
@@ -289,6 +313,14 @@ where
     let mut remaining = expected_remaining;
 
     while remaining > 0 {
+        let hole = probe(&mut src_file, source_bytes_read)?;
+        if hole > 0 {
+            pending_hole += hole;
+            source_bytes_read += hole;
+            remaining -= hole;
+            callback(hole);
+            continue;
+        }
         let read_limit = remaining.min(buffer.len() as u64) as usize;
         let n = src_file.read(&mut buffer[..read_limit])?;
         if n == 0 {
@@ -335,20 +367,26 @@ where
                 } else {
                     SPARSE_DETECT_SIZE
                 };
+                // Detection stays at page granularity. Flush contiguous data
+                // in one write, including the common all-dense buffer.
+                const ZEROS: [u8; SPARSE_DETECT_SIZE] = [0; SPARSE_DETECT_SIZE];
+                let mut run_start = 0;
                 let mut offset = 0;
-                while offset < n {
-                    let end = (offset + SPARSE_DETECT_SIZE).min(n);
-                    let chunk = &buffer[offset..end];
-                    if chunk.len() >= min_block && chunk.iter().all(|&b| b == 0) {
-                        pending_hole += chunk.len() as u64;
-                    } else {
-                        if pending_hole > 0 {
-                            dst_file.seek(StdSeekFrom::Current(pending_hole as i64))?;
-                            pending_hole = 0;
+                for chunk in buffer[..n].chunks(SPARSE_DETECT_SIZE) {
+                    if chunk.len() >= min_block && chunk == &ZEROS[..chunk.len()] {
+                        if run_start < offset {
+                            dst_file.write_all(&buffer[run_start..offset])?;
                         }
-                        dst_file.write_all(chunk)?;
+                        pending_hole += chunk.len() as u64;
+                        run_start = offset + chunk.len();
+                    } else if pending_hole != 0 {
+                        dst_file.seek(StdSeekFrom::Current(pending_hole as i64))?;
+                        pending_hole = 0;
                     }
-                    offset = end;
+                    offset += chunk.len();
+                }
+                if run_start < n {
+                    dst_file.write_all(&buffer[run_start..n])?;
                 }
             }
         }
@@ -363,7 +401,7 @@ where
 
             if blocks_since_checkpoint >= CHECKPOINT_INTERVAL_BLOCKS {
                 if let Some(ref s) = session {
-                    persist_checkpoint(&dst_file, s)?;
+                    persist_checkpoint(dst_file, s)?;
                 }
                 blocks_since_checkpoint = 0;
             }
@@ -409,7 +447,7 @@ where
         }
     }
     if let Some(ref s) = session {
-        persist_checkpoint(&dst_file, s)?;
+        persist_checkpoint(dst_file, s)?;
     }
 
     Ok((session, if start_offset == 0 { final_hash } else { None }))
@@ -459,12 +497,12 @@ mod checkpoint_tests {
         let expected_first = *blake3::hash(&bytes[..block]).as_bytes();
         let expected_tail = *blake3::hash(&bytes[block..]).as_bytes();
         let reader = SegmentedReader::new(bytes.clone(), [block / 2, block]);
-        let destination = std::fs::File::create(&dst).unwrap();
+        let mut destination = std::fs::File::create(&dst).unwrap();
         let session = Session::new(&src, &dst, bytes.len() as u64, 0, 0);
 
         let (session, _) = streaming_copy_sync_from_reader(
             reader,
-            destination,
+            &mut destination,
             Some(session),
             StreamingCopyParams {
                 sparse_mode: SparseMode::Never,
@@ -474,6 +512,7 @@ mod checkpoint_tests {
             },
             |_| {},
             |_| {},
+            |_, _| Ok(0),
         )
         .unwrap();
         let session = session.unwrap();
@@ -502,12 +541,12 @@ mod checkpoint_tests {
         let mut segments = vec![block; 15];
         segments.extend([block / 2, block]);
         let reader = SegmentedReader::new(bytes.clone(), segments);
-        let destination = std::fs::File::create(&dst).unwrap();
+        let mut destination = std::fs::File::create(&dst).unwrap();
         let session = Session::new(&src, &dst, bytes.len() as u64, 0, 0);
 
         let (session, _) = streaming_copy_sync_from_reader(
             reader,
-            destination,
+            &mut destination,
             Some(session),
             StreamingCopyParams {
                 sparse_mode: SparseMode::Never,
@@ -517,6 +556,7 @@ mod checkpoint_tests {
             },
             |_| {},
             |_| {},
+            |_, _| Ok(0),
         )
         .unwrap();
         let session = session.unwrap();
@@ -529,16 +569,50 @@ mod checkpoint_tests {
     }
 
     #[test]
+    fn sparse_runs_across_short_reads_preserve_content_length_and_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("sparse");
+        for mode in [SparseMode::Auto, SparseMode::Always, SparseMode::Never] {
+            let mut bytes = vec![0u8; 20 * 4096 + 47];
+            for page in [1, 2, 3, 7, 9, 10, 13, 14] {
+                bytes[page * 4096..(page + 1) * 4096].fill(page as u8);
+            }
+            bytes[12 * 4096 - 1] = 0x80;
+            let expected = blake3::hash(&bytes);
+            let (_, hash) = streaming_copy_sync_from_reader(
+                SegmentedReader::new(
+                    bytes.clone(),
+                    vec![5 * 4096, 2 * 4096, 123, 7 * 4096, 6 * 4096 - 76],
+                ),
+                &mut std::fs::File::create(&dst).unwrap(),
+                None,
+                StreamingCopyParams {
+                    sparse_mode: mode,
+                    start_offset: 0,
+                    expected_remaining: bytes.len() as u64,
+                    need_src_hash: true,
+                },
+                |_| {},
+                |_| {},
+                |_, _| Ok(0),
+            )
+            .unwrap();
+            assert_eq!(hash, Some(expected));
+            assert_eq!(std::fs::read(&dst).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn streaming_reader_rejects_eof_before_the_snapshot_length() {
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("destination.bin");
-        let destination = std::fs::File::create(&dst).unwrap();
+        let mut destination = std::fs::File::create(&dst).unwrap();
         let bytes = b"short source".to_vec();
         let reader = SegmentedReader::new(bytes.clone(), [3, 2, 7]);
 
         let error = streaming_copy_sync_from_reader(
             reader,
-            destination,
+            &mut destination,
             None,
             StreamingCopyParams {
                 sparse_mode: SparseMode::Never,
@@ -548,6 +622,7 @@ mod checkpoint_tests {
             },
             |_| {},
             |_| {},
+            |_, _| Ok(0),
         )
         .unwrap_err();
 
@@ -560,7 +635,7 @@ mod checkpoint_tests {
     fn streaming_reader_does_not_copy_bytes_beyond_the_snapshot_length() {
         let dir = tempfile::tempdir().unwrap();
         let dst = dir.path().join("destination.bin");
-        let destination = std::fs::File::create(&dst).unwrap();
+        let mut destination = std::fs::File::create(&dst).unwrap();
         let snapshot = b"snapshot";
         let mut grown = snapshot.to_vec();
         grown.extend_from_slice(b"-later-growth");
@@ -568,7 +643,7 @@ mod checkpoint_tests {
 
         streaming_copy_sync_from_reader(
             reader,
-            destination,
+            &mut destination,
             None,
             StreamingCopyParams {
                 sparse_mode: SparseMode::Never,
@@ -578,6 +653,7 @@ mod checkpoint_tests {
             },
             |_| {},
             |_| {},
+            |_, _| Ok(0),
         )
         .unwrap();
 
@@ -591,7 +667,7 @@ mod checkpoint_tests {
 
         streaming_copy_sync_from_reader(
             std::io::repeat(0).take(interval),
-            tempfile::tempfile().unwrap(),
+            &mut tempfile::tempfile().unwrap(),
             None,
             StreamingCopyParams {
                 sparse_mode: SparseMode::Always,
@@ -601,6 +677,7 @@ mod checkpoint_tests {
             },
             |_| {},
             |source_end| exact_releases.borrow_mut().push(source_end),
+            |_, _| Ok(0),
         )
         .unwrap();
 
@@ -613,7 +690,7 @@ mod checkpoint_tests {
         let below_releases = RefCell::new(Vec::new());
         streaming_copy_sync_from_reader(
             std::io::repeat(0).take(interval - 1),
-            tempfile::tempfile().unwrap(),
+            &mut tempfile::tempfile().unwrap(),
             None,
             StreamingCopyParams {
                 sparse_mode: SparseMode::Always,
@@ -623,6 +700,7 @@ mod checkpoint_tests {
             },
             |_| {},
             |source_end| below_releases.borrow_mut().push(source_end),
+            |_, _| Ok(0),
         )
         .unwrap();
 
@@ -738,17 +816,17 @@ mod checkpoint_tests {
         let result = finalize(
             stage_file,
             FinalizeParams {
-                write_target: &stage_path,
+                progress: None,
                 dst: &dst,
                 src: &src,
-                expected_file_size: b"source snapshot".len() as u64,
+                source_metadata: &src.metadata().unwrap(),
                 staging: Some(staging),
                 commit_policy: &commit_policy,
                 sync: false,
                 preserve: false,
-                source_times: None,
                 verify: false,
                 inline_src_hash: None,
+                #[cfg(feature = "test-support")]
                 corrupt_before_verify: false,
             },
         )
@@ -786,17 +864,17 @@ mod checkpoint_tests {
         let result = finalize(
             stage_file,
             FinalizeParams {
-                write_target: &stage_path,
+                progress: None,
                 dst: &dst,
                 src: &src,
-                expected_file_size: b"source snapshot".len() as u64,
+                source_metadata: &src.metadata().unwrap(),
                 staging: Some(staging),
                 commit_policy: &commit_policy,
                 sync: false,
                 preserve: false,
-                source_times: None,
                 verify: false,
                 inline_src_hash: None,
+                #[cfg(feature = "test-support")]
                 corrupt_before_verify: false,
             },
         )

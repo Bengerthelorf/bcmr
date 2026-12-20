@@ -1,4 +1,4 @@
-use super::ssh_cmd::{shell_escape, ssh_command, ssh_error_message};
+use super::ssh_cmd::{command_error_message, shell_escape, ssh_command};
 use super::{backend, sftp_ops};
 use super::{parse_remote_path, RemoteFileInfo, RemotePath};
 use crate::core::error::BcmrError;
@@ -18,11 +18,16 @@ pub async fn validate_ssh_connection(remote: &RemotePath) -> Result<(), BcmrErro
         backend::session(&target).await?;
         return Ok(());
     }
-    let output = ssh_command(&target).arg("echo ok").output().await?;
+    // Automatic selection already ran a successful command on this host.
+    if !backend::forced_ssh() {
+        return Ok(());
+    }
+    let output = super::ssh_cmd::capture_metadata(ssh_command(&target).arg("echo ok")).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            output.status,
             &stderr,
             &format!("Cannot connect to '{}'", target),
         )));
@@ -38,57 +43,97 @@ pub async fn remote_file_size(remote: &RemotePath) -> Result<Option<u64>, BcmrEr
             Err(error) => Err(error),
         };
     }
-    let output = ssh_command(&remote.ssh_target())
+    let output = super::ssh_cmd::capture_metadata(ssh_command(&remote.ssh_target())
         .arg(format!(
-            "stat -c '%s' '{}' 2>/dev/null || stat -f '%z' '{}'",
-            shell_escape(&option_safe_path(&remote.path)),
+            "export LC_ALL=C; if stat -c '%s' . >/dev/null 2>&1; then stat -c '%s' '{0}'; else stat -f '%z' '{0}'; fi",
             shell_escape(&option_safe_path(&remote.path))
-        ))
-        .output()
-        .await?;
-
+        ))).await?;
     if !output.status.success() {
-        return Ok(None);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(1)
+            && stderr.trim_end().ends_with("No such file or directory")
+        {
+            return Ok(None);
+        }
+        return Err(backend::invalid(command_error_message(
+            output.status,
+            &stderr,
+            &format!("Cannot probe file size for '{remote}'"),
+        )));
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.trim().parse::<u64>().ok())
+    let size = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| backend::invalid(format!("Invalid file size for '{remote}'")))?;
+    Ok(Some(size))
 }
 
 pub async fn remote_stat(remote: &RemotePath) -> Result<RemoteFileInfo, BcmrError> {
+    stat_path(remote, false).await
+}
+
+async fn stat_path(remote: &RemotePath, allow_dangling: bool) -> Result<RemoteFileInfo, BcmrError> {
     if backend::is_sftp(&remote.ssh_target()).await? {
         let attrs = sftp_ops::attrs(remote, true).await?;
+        if !attrs.is_file() && !attrs.is_dir() {
+            return Err(backend::invalid(format!(
+                "unsupported remote file type for '{remote}'"
+            )));
+        }
+        let size = match attrs.size {
+            Some(size) => size,
+            None if attrs.is_dir() => 0,
+            None => {
+                return Err(backend::invalid(format!(
+                    "missing SFTP file size for '{remote}'"
+                )))
+            }
+        };
         return Ok(RemoteFileInfo {
             is_dir: attrs.is_dir(),
-            size: attrs.size.unwrap_or(0),
+            size,
         });
     }
     let escaped = shell_escape(&option_safe_path(&remote.path));
-    let output = ssh_command(&remote.ssh_target())
+    // Detect the dialect separately so an error on the actual path cannot
+    // turn into a successful invocation of a different stat operation.
+    let output = super::ssh_cmd::capture_metadata(ssh_command(&remote.ssh_target())
         .arg(format!(
-            "LC_ALL=C stat -c '%F %s' '{0}' 2>/dev/null || LC_ALL=C stat -f '%HT %z' '{0}'",
+            "export LC_ALL=C; if stat -L -c '%s' . >/dev/null 2>&1; then stat -L -c '%F %s' '{0}'; else stat -L -f '%HT %z' '{0}'; fi",
             escaped
-        ))
-        .output()
+        )))
         .await?;
-
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        let message = command_error_message(
+            output.status,
             &stderr,
-            &format!("Cannot stat remote path '{}'", remote),
-        )));
+            &format!("Cannot stat remote path '{remote}'"),
+        );
+        if output.status.code() == Some(1)
+            && stderr.trim_end().ends_with("No such file or directory")
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, message).into());
+        }
+        return Err(backend::invalid(message));
     }
+    parse_remote_stat(&output.stdout, allow_dangling)
+        .ok_or_else(|| backend::invalid(format!("invalid remote stat response for '{remote}'")))
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.trim();
-    let is_dir = line.to_lowercase().starts_with("directory");
-    let size: u64 = line
-        .rsplit_once(' ')
-        .and_then(|(_, s)| s.parse().ok())
-        .unwrap_or(0);
-
-    Ok(RemoteFileInfo { is_dir, size })
+fn parse_remote_stat(bytes: &[u8], allow_dangling: bool) -> Option<RemoteFileInfo> {
+    let line = std::str::from_utf8(bytes).ok()?.trim_end();
+    let (kind, raw_size) = line.rsplit_once(' ')?;
+    let size = raw_size.parse().ok()?;
+    let is_dir = match kind {
+        "directory" | "Directory" => true,
+        "regular file" | "regular empty file" | "Regular File" => false,
+        // BSD stat -L may successfully return lstat data on ENOENT.
+        // Treat that entry as a leaf only for container selection.
+        "Symbolic Link" if allow_dangling => false,
+        _ => return None,
+    };
+    Some(RemoteFileInfo { is_dir, size })
 }
 
 pub async fn remote_total_size(remote: &RemotePath, recursive: bool) -> Result<u64, BcmrError> {
@@ -122,14 +167,15 @@ pub async fn remote_total_size(remote: &RemotePath, recursive: bool) -> Result<u
     }
 
     let escaped = shell_escape(&option_safe_path(&remote.path));
-    let output = ssh_command(&remote.ssh_target())
-        .arg(format!("LC_ALL=C du -sk '{}' 2>/dev/null", escaped))
-        .output()
-        .await?;
+    let output = super::ssh_cmd::capture_metadata(
+        ssh_command(&remote.ssh_target()).arg(format!("LC_ALL=C du -sk '{}' 2>/dev/null", escaped)),
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            output.status,
             &stderr,
             &format!("Cannot compute size of remote path '{}'", remote),
         )));
@@ -139,9 +185,10 @@ pub async fn remote_total_size(remote: &RemotePath, recursive: bool) -> Result<u
         .split_ascii_whitespace()
         .next()
         .and_then(|t| t.parse::<u64>().ok())
-        .unwrap_or(0);
+        .ok_or_else(|| backend::invalid("invalid remote disk usage response"))?;
 
-    Ok(kbs * 1024)
+    kbs.checked_mul(1024)
+        .ok_or_else(|| backend::invalid("remote disk usage overflow"))
 }
 
 // Probe extensions before producing any listing bytes: falling back after a
@@ -152,7 +199,11 @@ const REMOTE_LIST_SCRIPT: &str = r#"
 case "$1" in /*) root=$1 ;; *) root=./$1 ;; esac
 CDPATH= cd "$root" || exit 1
 if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
-    find . -mindepth 1 -printf '%P\0%s\0%y\0'
+    if [ "$2" = shallow ]; then
+        find . -mindepth 1 -maxdepth 1 -printf '%P\0%s\0%y\0'
+    else
+        find . -mindepth 1 -printf '%P\0%s\0%y\0'
+    fi
 else
     if LC_ALL=C stat -c '%s %F' . >/dev/null 2>&1; then
         style=gnu
@@ -162,7 +213,8 @@ else
         printf '%s\n' 'Cannot read directory metadata with remote stat' >&2
         exit 1
     fi
-    find . ! -path . -exec sh -c '
+    if [ "$2" = shallow ]; then set -- -prune; else set --; fi
+    find . ! -path . "$@" -exec sh -c '
         style=$1
         shift
         for path in "$@"; do
@@ -187,24 +239,24 @@ fn parse_remote_listing(raw: &[u8]) -> Result<Vec<(String, u64, bool)>, &'static
     if !raw.ends_with(&[0]) {
         return Err("listing is missing its final NUL delimiter");
     }
-    let fields: Vec<&[u8]> = raw[..raw.len() - 1].split(|byte| *byte == 0).collect();
-    if !fields.len().is_multiple_of(3) {
-        return Err("listing contains an incomplete entry");
-    }
-    let mut entries = Vec::with_capacity(fields.len() / 3);
-    for entry in fields.as_chunks::<3>().0 {
-        let path = std::str::from_utf8(entry[0]).map_err(|_| "listing path is not UTF-8")?;
+    let mut fields = raw[..raw.len() - 1].split(|byte| *byte == 0);
+    let mut entries = Vec::new();
+    while let Some(path) = fields.next() {
+        let (Some(size), Some(kind)) = (fields.next(), fields.next()) else {
+            return Err("listing contains an incomplete entry");
+        };
+        let path = std::str::from_utf8(path).map_err(|_| "listing path is not UTF-8")?;
         // Remote names use '/' even when the client runs on Windows. Native
         // Path components would mistake valid remote backslashes/colons for
         // Windows path syntax.
         if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err("listing contains an invalid relative path");
         }
-        let size = std::str::from_utf8(entry[1])
+        let size = std::str::from_utf8(size)
             .map_err(|_| "listing size is not UTF-8")?
             .parse::<u64>()
             .map_err(|_| "listing contains an invalid file size")?;
-        let is_dir = match entry[2] {
+        let is_dir = match kind {
             b"d" => true,
             b"f" | b"l" | b"b" | b"c" | b"p" | b"s" | b"D" => false,
             _ => return Err("listing contains an invalid entry type"),
@@ -214,6 +266,7 @@ fn parse_remote_listing(raw: &[u8]) -> Result<Vec<(String, u64, bool)>, &'static
     Ok(entries)
 }
 
+#[allow(dead_code)] // Public library API. The CLI uses the link-aware inventory.
 pub async fn remote_list_files(remote: &RemotePath) -> Result<Vec<(String, u64, bool)>, BcmrError> {
     if backend::is_sftp(&remote.ssh_target()).await? {
         return Ok(sftp_ops::inventory(remote, false, &[])
@@ -223,19 +276,26 @@ pub async fn remote_list_files(remote: &RemotePath) -> Result<Vec<(String, u64, 
             .map(|entry| (entry.path, entry.size, entry.is_dir))
             .collect());
     }
+    shell_listing(remote, false).await
+}
+
+async fn shell_listing(
+    remote: &RemotePath,
+    shallow: bool,
+) -> Result<Vec<(String, u64, bool)>, BcmrError> {
     let command = format!(
-        "sh -c '{}' bcmr-list '{}'",
+        "sh -c '{}' bcmr-list '{}' {}",
         shell_escape(REMOTE_LIST_SCRIPT),
-        shell_escape(&option_safe_path(&remote.path))
+        shell_escape(&option_safe_path(&remote.path)),
+        if shallow { "shallow" } else { "recursive" }
     );
-    let output = ssh_command(&remote.ssh_target())
-        .arg(command)
-        .output()
-        .await?;
+    let output =
+        super::ssh_cmd::capture_listing(ssh_command(&remote.ssh_target()).arg(command)).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            output.status,
             &stderr,
             &format!("Cannot list remote directory '{}'", remote),
         )));
@@ -267,32 +327,9 @@ pub async fn remote_list_shallow(
             })
             .collect();
     }
-    let escaped = shell_escape(&option_safe_path(&remote.path));
-    let cmd = format!(
-        "find '{}' -maxdepth 1 -mindepth 1 -printf '%f\\0%s\\0%y\\0' 2>/dev/null; true",
-        escaped
-    );
-    let output = ssh_command(&remote.ssh_target()).arg(cmd).output().await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
-            &stderr,
-            &format!("Cannot list remote directory '{}'", remote),
-        )));
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let fields: Vec<&str> = raw.split('\0').collect();
-    let mut entries = Vec::new();
-    let mut i = 0;
-    while i + 3 <= fields.len() {
-        let name = fields[i].to_string();
-        let size: u64 = fields[i + 1].parse().unwrap_or(0);
-        let is_dir = fields[i + 2] == "d";
-        i += 3;
-        if name.is_empty() {
-            continue;
-        }
-        entries.push((name, size, is_dir));
+    let entries = shell_listing(remote, true).await?;
+    if entries.iter().any(|(name, _, _)| name.contains('/')) {
+        return Err(backend::invalid("invalid nested name in shallow listing"));
     }
     Ok(entries)
 }
@@ -315,6 +352,7 @@ pub async fn remote_file_hash(
 
     let mut child = ssh_command(&remote.ssh_target())
         .arg(cmd)
+        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -323,20 +361,9 @@ pub async fn remote_file_hash(
         .stdout
         .take()
         .ok_or_else(|| BcmrError::InvalidInput("Failed to capture SSH stdout".to_string()))?;
-    let stderr_pipe = child.stderr.take();
-
-    // Drain stderr in parallel — > ~64 KB of diagnostics blocks the remote
-    // writer and deadlocks `child.wait()` if we only read after the loop.
-    let stderr_task: tokio::task::JoinHandle<String> = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_string(&mut buf).await;
-        }
-        buf
-    });
-
+    let stderr_task = tokio::spawn(super::ssh_cmd::drain_diagnostics(child.stderr.take()));
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; 4 * 1024 * 1024];
+    let mut buffer = vec![0u8; 128 * 1024];
     loop {
         let n = stdout.read(&mut buffer).await?;
         if n == 0 {
@@ -348,7 +375,8 @@ pub async fn remote_file_hash(
     let status = child.wait().await?;
     let stderr_buf = stderr_task.await.unwrap_or_default();
     if !status.success() {
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            status,
             &stderr_buf,
             &format!("Failed to hash remote file '{}'", remote),
         )));
@@ -385,18 +413,21 @@ pub async fn resolve_remote_home(ssh_target: &str, user_spec: &str) -> Result<St
         format!("printf '%s' ~{}", user_spec)
     };
 
-    let output = ssh_command(ssh_target).arg(&probe).output().await?;
+    let output = super::ssh_cmd::capture_metadata(ssh_command(ssh_target).arg(&probe)).await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            output.status,
             &stderr,
             &format!("remote ~{} expansion on '{}'", user_spec, ssh_target),
         )));
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let home = raw.trim().to_string();
-    if home.is_empty() || home.starts_with('~') {
+    // The command uses printf with no terminator. Trimming whitespace here
+    // can redirect a destructive operation to a different directory.
+    let home = String::from_utf8(output.stdout)
+        .map_err(|_| backend::invalid("remote home directory is not valid UTF-8"))?;
+    if !home.starts_with('/') || home.contains('\0') {
         return Err(BcmrError::InvalidInput(format!(
             "remote did not expand ~{} (no such user, or HOME unset)",
             user_spec
@@ -413,26 +444,20 @@ pub async fn expand_remote_tilde(ssh_target: &str, path: &str) -> Result<String,
     Ok(format!("{}{}", home, suffix))
 }
 
-pub async fn remote_path_is_directory(remote: &RemotePath) -> bool {
-    if backend::is_sftp(&remote.ssh_target())
-        .await
-        .unwrap_or(false)
-    {
-        return sftp_ops::attrs(remote, true)
-            .await
-            .is_ok_and(|attrs| attrs.is_dir());
+/// Remote destination selection must distinguish an absent path from
+/// unavailable metadata. A failed probe must never change the write target.
+pub async fn remote_directory_probe(remote: &RemotePath) -> Result<bool, BcmrError> {
+    match stat_path(remote, true).await {
+        Ok(info) => Ok(info.is_dir),
+        Err(error) if backend::missing(&error) => Ok(false),
+        Err(error) => Err(error),
     }
-    let cmd = format!(
-        "test -d '{}'",
-        shell_escape(&option_safe_path(&remote.path))
-    );
-    let status = ssh_command(&remote.ssh_target())
-        .arg(&cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
-    matches!(status, Ok(s) if s.success())
+}
+
+/// Best-effort compatibility helper. Use remote_directory_probe for mutations.
+#[allow(dead_code)]
+pub async fn remote_path_is_directory(remote: &RemotePath) -> bool {
+    remote_directory_probe(remote).await.unwrap_or(false)
 }
 
 pub async fn remote_remove(
@@ -441,6 +466,7 @@ pub async fn remote_remove(
     force: bool,
     dir_only: bool,
 ) -> Result<(), BcmrError> {
+    remote.validate_removal()?;
     let target = remote.ssh_target();
     if backend::is_sftp(&target).await? {
         let metadata = match sftp_ops::attrs(remote, false).await {
@@ -491,11 +517,12 @@ pub async fn remote_remove(
         format!("rm{} -- '{}'", flags, escaped)
     };
 
-    let output = ssh_command(&target).arg(&cmd).output().await?;
+    let output = super::ssh_cmd::capture_metadata(ssh_command(&target).arg(&cmd)).await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BcmrError::InvalidInput(ssh_error_message(
+        return Err(BcmrError::InvalidInput(command_error_message(
+            output.status,
             &stderr,
             &format!("Cannot remove remote path '{}'", remote),
         )));
@@ -524,6 +551,29 @@ pub async fn complete_remote_path(partial: &str) -> Result<Vec<String>, BcmrErro
     // Resolve only the directory used for I/O. Candidates retain the user's
     // spelling (~, ~user, and relative paths), and no path is evaluated as code.
     let expanded_dir = expand_remote_tilde(&target, &dir).await?;
+    let uri = partial
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("scp://"));
+    let base = if dir == "." { "" } else { &dir };
+    let mut candidates = Vec::new();
+    let mut add = |name: &str, is_dir: bool| {
+        if !name.starts_with(&prefix) {
+            return;
+        }
+        let mut candidate = remote.clone();
+        candidate.path = format!("{base}{name}{}", if is_dir { "/" } else { "" });
+        let displayed = if uri {
+            candidate.uri_display()
+        } else {
+            candidate.display()
+        };
+        // Shell integrations use one line per candidate. Never substitute an
+        // escaped name which would select another entry when inserted.
+        if !displayed.chars().any(crate::core::terminal_control) {
+            candidates.push(displayed);
+        }
+    };
+
     if backend::is_sftp(&target).await? {
         let entries = backend::session(&target)
             .await?
@@ -531,72 +581,52 @@ pub async fn complete_remote_path(partial: &str) -> Result<Vec<String>, BcmrErro
             .await
             .readdir(&expanded_dir)
             .await?;
-        let base = if dir == "." { "" } else { &dir };
-        let mut candidates = Vec::new();
         for (name, attrs) in entries {
-            let name = sftp_ops::utf8(name, "completion name")?;
-            if !prefix.is_empty() && !name.starts_with(&prefix) {
-                continue;
+            if let Ok(name) = std::str::from_utf8(&name) {
+                add(name, attrs.is_dir());
             }
-            let mut candidate = remote.clone();
-            candidate.path = format!("{base}{name}{}", if attrs.is_dir() { "/" } else { "" });
-            candidates.push(
-                if partial
-                    .get(..6)
-                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("scp://"))
-                {
-                    candidate.uri_display()
-                } else {
-                    candidate.display()
-                },
-            );
         }
-        candidates.sort();
-        return Ok(candidates);
-    }
-    let output = ssh_command(&target)
-        .arg(format!(
-            "LC_ALL=C ls -1ap -- '{}'",
-            shell_escape(&expanded_dir)
-        ))
-        .output()
-        .await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let context = format!("Cannot complete remote path '{}'", partial);
-        let diagnostic = if output.status.code() == Some(255) {
-            ssh_error_message(&stderr, &context)
-        } else {
-            // An authenticated remote ls can fail with "Permission denied".
-            // Preserve that diagnostic instead of calling it an SSH auth error.
-            format!(
-                "{}: remote directory listing failed ({}): {}",
-                context,
+    } else {
+        // A single level with NUL records on BSD and GNU find. Batch builtin
+        // tests so completion does not fork a stat process for each name.
+        const CANDIDATES: &str = r#"for entry do
+    suffix=
+    if [ ! -L "$entry" ] && [ -d "$entry" ]; then suffix=/; fi
+    printf "%s%s\000" "${entry##*/}" "$suffix" || exit 1
+done"#;
+        let command = format!(
+            "LC_ALL=C find '{}/.' ! -name . -prune -exec sh -c '{}' bcmr-complete {{}} +",
+            shell_escape(&option_safe_path(&expanded_dir)),
+            shell_escape(CANDIDATES),
+        );
+        let output = super::ssh_cmd::capture_listing(ssh_command(&target).arg(command)).await?;
+        if !output.status.success() {
+            return Err(BcmrError::InvalidInput(command_error_message(
                 output.status,
-                stderr.trim()
-            )
-        };
-        return Err(BcmrError::InvalidInput(diagnostic));
-    }
-
-    let base = if dir == "." { String::new() } else { dir };
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|l| *l != "./" && *l != "../")
-        .filter(|l| prefix.is_empty() || l.starts_with(&prefix))
-        .map(|name| {
-            let mut candidate = remote.clone();
-            candidate.path = format!("{base}{name}");
-            if partial
-                .get(..6)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("scp://"))
-            {
-                candidate.uri_display()
-            } else {
-                candidate.display()
+                &String::from_utf8_lossy(&output.stderr),
+                &format!("Cannot complete remote path '{}'", partial),
+            )));
+        }
+        if !output.stdout.is_empty() && output.stdout.last() != Some(&0) {
+            return Err(backend::invalid("incomplete remote completion listing"));
+        }
+        for raw in output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|raw| !raw.is_empty())
+        {
+            let Ok(entry) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            let name = entry.strip_suffix('/').unwrap_or(entry);
+            if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+                return Err(backend::invalid("invalid remote completion entry"));
             }
-        })
-        .collect())
+            add(name, entry.ends_with('/'));
+        }
+    }
+    candidates.sort_unstable();
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -644,6 +674,17 @@ mod listing_tests {
             assert!(parse_remote_listing(raw).is_err(), "accepted {raw:?}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bsd_dangling_symlink_is_a_leaf_only_for_directory_selection() {
+    let record = b"Symbolic Link 7\n";
+    assert!(parse_remote_stat(record, false).is_none());
+    assert!(!parse_remote_stat(record, true).unwrap().is_dir);
+    assert!(parse_remote_stat(b"Directory 0\n", true).unwrap().is_dir);
+    assert!(parse_remote_stat(b"banner\nDirectory 0\n", true).is_none());
+    assert!(parse_remote_stat(b"Socket 0\n", true).is_none());
 }
 
 #[cfg(test)]

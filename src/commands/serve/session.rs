@@ -72,7 +72,15 @@ where
 
     let mut framing = Framing::plain();
 
-    let effective_caps = match framing.read_message(reader).await? {
+    let hello = framing.read_message(reader);
+    let first_message = if !allow_direct_tcp && direct_tcp_key.is_none() {
+        // Only the standalone loopback test listener needs a first-frame
+        // deadline. SSH and the authenticated rendezvous own their handshake.
+        tokio::time::timeout(std::time::Duration::from_secs(10), hello).await??
+    } else {
+        hello.await?
+    };
+    let effective_caps = match first_message {
         Some(Message::Hello { version, caps }) => {
             if version != PROTOCOL_VERSION {
                 framing

@@ -7,6 +7,8 @@ locale: zh-Hant
 
 BCMR 從 `~/.config/bcmr/config.toml`（或 `config.yaml`）讀取設定。所有設定均為可選 — 缺省時使用預設值。
 
+BCMR 合併設定後會檢查 `copy.reflink`、`copy.sparse` 和 `scp.compression`。填入無效值時會停止執行，可用 `bcmr doctor` 找出原因。`never` 在前兩項中等同於 `disable`，在 SSH 壓縮設定中等同於 `off`。強制檔案配置要求所有傳輸路徑都在本機。遠端複製時可用 `--reflink=auto` 或 `--sparse=auto` 覆蓋有效的強制設定。
+
 ## 完整範例
 
 ```toml
@@ -16,15 +18,12 @@ update_check = "off"     # "off"（預設，不存取網路）、"quiet" 或 "no
 style = "auto"           # "auto"（預設）、"tui"、"inline"、"plain" 或 "off"
 
 [progress.theme]
-bar_gradient = ["#CABBE9", "#7E6EAC"]   # 進度條的十六進位漸變色
-bar_complete_char = "█"
-bar_incomplete_char = "░"
+bar_gradient = ["#A78AF5", "#CDBDFF"]   # 進度條的十六進位漸變色
+bar_complete_char = "━"
+bar_incomplete_char = "─"
 text_color = "reset"                     # "reset"、顏色名或 "#RRGGBB"
-border_color = "#9E8BCA"
-title_color = "#9E8BCA"
-
-[progress.layout]
-box_style = "rounded"    # "rounded"（預設）、"double"、"heavy"、"single"
+border_color = "#596078"
+title_color = "#BBA6FF"
 
 [copy]
 reflink = "auto"         # "auto"（預設）、"force" 或 "disable"
@@ -47,8 +46,8 @@ compression = "auto"     # "auto"（預設）、"force" 或 "off"
 | 值 | 說明 |
 |----|------|
 | `"auto"` | 在終端的命令下方更新 inline，管道中使用 plain（預設） |
-| `"tui"` | 帶漸變進度條、ETA、速度和逐檔案狀態的 TUI |
-| `"inline"` | 無顏色、即時更新的 3 行顯示 |
+| `"tui"` | 相容舊命令的 `inline` 別名，不切換畫面、不接管鍵盤 |
+| `"inline"` | 在命令下方動態顯示，按可用空間展開並行明細，結束後收合 |
 | `"plain"` | 不使用游標控制、適合日誌的最終摘要 |
 | `"off"` | 不顯示進度 |
 
@@ -56,19 +55,16 @@ compression = "auto"     # "auto"（預設）、"force" 或 "off"
 
 ### `progress.theme`
 
-- **`bar_gradient`** — 十六進位顏色陣列，進度條在顏色間插值。預設：`["#CABBE9", "#7E6EAC"]`（莫蘭迪紫）。
+- **`bar_gradient`** — 十六進位顏色陣列，進度條在顏色間插值。預設：`["#A78AF5", "#CDBDFF"]`。
 - **`bar_complete_char`** / **`bar_incomplete_char`** — 已完成和未完成部分的字元。
 - **`text_color`** — 顏色名（`"red"`、`"green"` 等）、十六進位（`"#RRGGBB"`）或 `"reset"` 使用終端預設色。
 - **`border_color`** / **`title_color`** — 格式同 `text_color`。
 
+當 `COLORFGBG` 指示淺色背景（7、15、231 或 255）時，內建配色會改用較深的強調色。明確設定的主題色優先。
+
 ### `progress.layout.box_style`
 
-| 值 | 預覽 |
-|----|------|
-| `"rounded"` | `╭──╮ ╰──╯` |
-| `"single"` | `┌──┐ └──┘` |
-| `"double"` | `╔══╗ ╚══╝` |
-| `"heavy"` | `┏━━┓ ┗━━┛` |
+保留舊設定的解析相容性，不再繪製外框。`border_color` 用於進度軌道和分支，`title_color` 用於活動指示與百分比。非空 `NO_COLOR` 只關閉顏色；靜態日誌請選擇 `plain`。
 
 ## 複製設定
 
@@ -96,7 +92,7 @@ compression = "auto"     # "auto"（預設）、"force" 或 "off"
 
 > **注意：** 設定檔中也接受 `"never"` 作為 `"disable"` 的別名。
 
-## SCP 設定
+## 遠端傳輸設定
 
 ### `scp.parallel_transfers`
 
@@ -106,7 +102,7 @@ compression = "auto"     # "auto"（預設）、"force" 或 "off"
 |----|------|
 | `4` | 預設 — 4 個並行 SSH 串流 |
 | `1` | 順序傳輸（無並行） |
-| `N` | 任意正整數 |
+| `N` | 1–128。本機 `-j` 也使用此範圍。 |
 
 ### `scp.compression`
 
@@ -217,12 +213,15 @@ BCMR_PROFILE=home bcmr copy ./report.pdf host:dst/
 
 | 變數 | 預設值 | 說明 |
 |------|--------|------|
+| `BCMR_SFTP_REQUESTS` | `32` | SFTP 請求視窗，範圍為 1–128。設為 1 可循序收發。 |
+| `BCMR_SSH_NO_MULTIPLEX` | 未設定 | 設為 1 可停用傳統 SSH 控制通訊端重用。沒有安全的私人路徑時會自動停用。 |
+| `BCMR_JOBS_DIR` | 平台資料目錄 | 私人工作記錄目錄。在 Unix 上，新目錄權限為 0700，新檔案為 0600。 |
 | `BCMR_CAS_DIR` | `$XDG_DATA_HOME/bcmr/cas` | 覆蓋 [遠端去重](/zh-Hant/guide/remote-copy#wire-compression-dedup) 使用的內容定址儲存位置。整合測試也用它指向 tempdir 做隔離。 |
 | `BCMR_CAS_CAP_MB` | `1024`（1 GiB） | CAS 的軟上限（位元組數），每次啟用去重的 PUT 前透過 LRU 驅逐來維持。設為 `0` 停用上限，讓倉庫無限增長。值以 MiB 為單位。 |
 
 **未設定 `BCMR_CAS_DIR` 時的 CAS 路徑**：
 - Linux：`~/.local/share/bcmr/cas/`
 - macOS：`~/Library/Application Support/bcmr/cas/`
-- Windows：`%APPDATA%\bcmr\cas\`
+- Windows：`%LOCALAPPDATA%\bcmr\cas\`
 
-區塊檔案放在兩級十六進位前綴下（`<aa>/<bb>/<rest>.blk`），這樣在常見 workload 下單目錄不會超過約 6.5w 筆。清理倉庫是安全的：`rm -rf` 掉 cas 目錄，下次啟用去重的 PUT 會從線路重建。
+本機快取按 `<aa>/<bb>/<60 位十六進位>.blk` 儲存。serve 快取依根目錄身分隔離，容量上限與本機快取分開計算。請使用專用目錄，維護前停止相關傳輸。後續支援去重的上傳可重新填入缺少的區塊。

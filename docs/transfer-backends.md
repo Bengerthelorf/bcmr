@@ -4,7 +4,7 @@ section: guide
 order: 12
 ---
 
-bcmr 0.7.1 supports temporary connections, mixed sources, client-mediated
+bcmr supports temporary connections, mixed sources, client-mediated
 relay and subsystem-only SFTP accounts.
 
 ```bash
@@ -21,6 +21,50 @@ uses SFTP when exec is unavailable and a real subsystem handshake succeeds.
 `ssh` explicitly selects serve/shell; `sftp` connects only to the subsystem.
 Authentication/network errors remain distinct. Global SSH options apply before
 patterns, completion, deployment diagnostics and background execution.
+
+Remote transfers never require the [standalone local test listener](./remote-copy.md#local-test-listener).
+That interface has no peer authentication and accepts only loopback clients
+with an explicit, restricted root.
+
+## Throughput and fallback
+
+| Workload | Start with | Constrained alternative |
+|---|---|---|
+| Many files | `-P 4` on a compatible serve peer | `-P 1` for a host with a low session limit |
+| Large verified download | `--direct=direct -P 4 -V` if the peer is reachable | `--direct=ssh -V` through a jump host or firewall |
+| SFTP-only account | `--remote-backend=sftp` | `BCMR_SFTP_REQUESTS=1` for serial subsystem I/O |
+| Shared link | `--bandwidth-limit=10MiB/s` | Lower the aggregate budget without disabling verification |
+
+`-P` is a ceiling of 1–128, default 4. A single upload uses one data session.
+A direct download of at least 64 MiB can use separate ranges, with roughly
+16 MiB per stream and at most `-P` connections. The client verifies a staged
+`-V` download before publishing. No single upload is striped across writers.
+
+The client can use fewer successfully opened sessions. When direct setup is
+unavailable, the ordinary route can try serve over SSH, then shell transfer
+on a compatible operation. A cryptographic failure is fatal. Once payload
+work begins, errors are returned without replay on another backend.
+`--json` records `backend` and any `fallback_reasons`. Automatic selection of
+SFTP records `exec_unavailable`. Host-key failures stop discovery and new
+serve connections, even when some pool members authenticated successfully.
+Noninteractive login failures also stop selection. An interactive SSH session
+can still use a password when an optional batch-only serve probe cannot.
+Legacy SSH can share one private control socket within a command. A later
+invocation authenticates again. If a safe socket path is unavailable, BCMR
+opens individual connections. Use `BCMR_SSH_NO_MULTIPLEX=1` to disable reuse.
+
+An SFTP window defaults to 32 requests of up to 32 KiB each, or 1 MiB of
+payload per full window. Set `BCMR_SFTP_REQUESTS` to 1–128. A short middle read
+switches subsequent reads to one request at a time. The client correlates
+out-of-order replies by ID. It drains ordinary status errors and discards
+connections after invalid framing, transport loss or cancellation. Selected
+metadata probes are batched. `-P` does not change this subsystem window.
+
+SSH control responses are capped at 1 MiB, shell directory listings at 64 MiB
+per command, and serve LIST responses at 16 MiB per frame. A truncated or
+oversized reply is an error. Narrow the requested subtree when needed.
+
+## Bandwidth accounting
 
 The aggregate limiter counts delivered uncompressed application payload bytes
 per second. `10KiB` is 10 × 1024 B/s; `10kB` is 10 × 1000 B/s. A bare positive
@@ -63,7 +107,7 @@ composite backend and explicit requests fail before transfer. OpenSSH compressio
 can be configured in the selected SSH config file. Ordinary serve keeps its
 existing compression/direct transport support.
 
-Move sources with colliding destination basenames are refused even with `-f`.
+Copy and move sources with colliding destination leaf names are refused even with `-f`.
 For delivered remote/composite leaves, cleanup quarantines the source and checks
 that every recorded destination still holds the delivered file or link before
 unlinking. A changed destination or an alias of the quarantined source cancels

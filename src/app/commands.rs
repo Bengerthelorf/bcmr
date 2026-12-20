@@ -1,5 +1,4 @@
-use crate::app::completions::validate_mode;
-use crate::app::prompts::{confirm_overwrite, confirm_removal, first_display_name};
+use crate::app::prompts::{confirm_removal, first_display_name};
 use crate::app::runners::{resume_or_new_runner, start_scanning_runner};
 use crate::cli::Commands;
 use crate::commands;
@@ -9,6 +8,7 @@ use crate::core::error::BcmrError;
 use crate::output;
 use crate::ui::runner::ProgressRunner;
 use crate::ui::utils::format_bytes;
+use crate::ui::utils::{terminal_path, terminal_text};
 use anyhow::{bail, Result};
 
 #[cfg(unix)]
@@ -73,40 +73,43 @@ fn validate_source_kind(src: &std::path::Path, no_deref: bool) -> Result<()> {
     Ok(())
 }
 
-fn source_basename(src: &std::path::Path) -> Option<String> {
+fn source_basename(src: &std::path::Path) -> Option<std::path::PathBuf> {
     use crate::core::remote::parse_remote_path;
     let s = src.to_string_lossy();
     if let Some(rsrc) = parse_remote_path(&s) {
         let name = rsrc.file_name();
-        (!name.is_empty()).then(|| name.to_string())
+        (!name.is_empty() && name != ".").then(|| std::path::PathBuf::from(name))
+    } else if commands::copy::copies_directory_contents(src) {
+        None
     } else {
-        src.file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_string())
+        // Local glob expansion may yield names that cannot be expressed
+        // in UTF-8. Dropping them here bypasses the native move guard.
+        src.file_name().map(std::path::PathBuf::from)
     }
-}
-
-fn check_basename_collisions(sources: &[std::path::PathBuf], force: bool) -> Result<()> {
-    check_source_collisions(sources, force, false)
-}
-
-fn check_move_collisions(sources: &[std::path::PathBuf]) -> Result<()> {
-    check_source_collisions(sources, false, true)
 }
 
 fn check_source_collisions(
     sources: &[std::path::PathBuf],
-    force: bool,
-    moving: bool,
+    dest: &std::path::Path,
+    args: &Commands,
 ) -> Result<()> {
+    use crate::core::destination::NameRules;
     use std::collections::BTreeMap;
     if sources.len() < 2 {
         return Ok(());
     }
-    let mut groups: BTreeMap<String, Vec<&std::path::Path>> = BTreeMap::new();
+    let rules = if crate::core::remote::parse_remote_path(&dest.to_string_lossy()).is_some() {
+        NameRules::remote(args.can_replace_target())
+    } else {
+        NameRules::local(dest)
+    };
+    let mut groups: BTreeMap<std::path::PathBuf, Vec<&std::path::Path>> = BTreeMap::new();
     for src in sources {
         if let Some(name) = source_basename(src) {
-            groups.entry(name).or_default().push(src.as_path());
+            groups
+                .entry(rules.path_key(&name).into_owned())
+                .or_default()
+                .push(src.as_path());
         }
     }
     let collisions: Vec<_> = groups.iter().filter(|(_, v)| v.len() > 1).collect();
@@ -117,22 +120,49 @@ fn check_source_collisions(
         "Multiple sources collide on basename at destination — last writer would silently win:\n",
     );
     for (name, paths) in &collisions {
-        msg.push_str(&format!("  '{}' from:\n", name));
+        msg.push_str(&format!("  '{}' from:\n", name.display()));
         for p in *paths {
             msg.push_str(&format!("    {}\n", p.display()));
         }
     }
-    if force {
-        eprintln!("bcmr: warning: {}", msg.trim_end());
-        eprintln!("bcmr: -f set, proceeding (last writer wins).");
-        return Ok(());
-    }
-    if moving {
+    if matches!(args, Commands::Move { .. }) {
         msg.push_str("Move sources must have distinct destination names, including with --force: cleanup cannot remove a source whose bytes were replaced by another source.");
     } else {
-        msg.push_str("Pass -f/--force to allow the last-writer-wins overwrite, or copy each source to a distinct destination.");
+        msg.push_str("Copy each source to a distinct destination. --force only replaces existing files, it cannot choose between multiple sources.");
     }
-    bail!("{}", msg);
+    Err(BcmrError::InvalidInput(msg).into())
+}
+
+// Validate the entire fan-out before the first target can be published or
+// a job submitted. A forced layout cannot be promised on a remote stream.
+pub(crate) fn validate_transfer_modes(command: &Commands) -> Result<()> {
+    let Some(args) = command.copy_move_args() else {
+        return Ok(());
+    };
+    let defaults = &crate::config::CONFIG.copy;
+    for (name, requested, default) in [
+        ("reflink", command.get_reflink_mode(), &defaults.reflink),
+        ("sparse", command.get_sparse_mode(), &defaults.sparse),
+    ] {
+        let mode = requested.as_deref().unwrap_or(default);
+        if !crate::config::valid_copy_mode(mode) {
+            bail!(BcmrError::InvalidInput(format!(
+                "Invalid {name} mode '{mode}'. Supported modes: force, disable, never, auto."
+            )));
+        }
+        if mode.eq_ignore_ascii_case("force")
+            && args.paths.iter().chain(&args.to).any(|path| {
+                crate::core::remote::parse_remote_path(&path.to_string_lossy()).is_some()
+            })
+        {
+            let prefix = if requested.is_some() { "--" } else { "copy." };
+            bail!(BcmrError::InvalidInput(format!(
+                "{prefix}{name}=force requires a local copy. Remote streams cannot guarantee this layout"
+            )));
+        }
+    }
+    commands::copy::validate_layout(command)?;
+    Ok(())
 }
 
 fn reject_dash_sentinel(cm: &crate::cli::CopyMoveArgs) -> Result<()> {
@@ -156,20 +186,33 @@ pub(crate) async fn handle_copy_command(args: &Commands) -> Result<()> {
 
     if cm.to.is_empty() {
         if cm.paths.len() < 2 {
-            bail!("missing destination — pass at least <SRC> <DEST> or use --to <DEST>");
+            bail!(BcmrError::InvalidInput(
+                "missing destination — pass at least <SRC> <DEST> or use --to <DEST>".into()
+            ));
         }
-        return handle_copy_one(args, None).await;
+        return handle_copy_one(args, None, None).await;
     }
 
     let mut failures = 0usize;
-    for dest in &cm.to {
-        if !is_json_mode() && !args.is_quiet() {
-            eprintln!("→ copying to {}", dest.display());
+    for (index, dest) in cm.to.iter().enumerate() {
+        if !is_json_mode() && !args.is_quiet() && !crate::ui::operation::live() {
+            eprintln!("→ copying to {}", terminal_path(dest));
         }
-        if let Err(e) = handle_copy_one(args, Some(dest)).await {
+        crate::ui::operation::start_target(index);
+        let result = handle_copy_one(args, Some(dest), None).await;
+        if is_json_mode() {
+            crate::ui::json::emit_target(index, dest, result.as_ref().err())?;
+        }
+        if let Err(e) = result {
             crate::core::interrupt::check()?;
             failures += 1;
-            eprintln!("Error copying to {}: {}", dest.display(), e);
+            if !is_json_mode() {
+                eprintln!(
+                    "Error copying to {}: {}",
+                    terminal_path(dest),
+                    terminal_text(&e.to_string())
+                );
+            }
         }
     }
     if failures > 0 {
@@ -196,7 +239,11 @@ fn select_transfer_sources(
         .collect()
 }
 
-async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path>) -> Result<()> {
+async fn handle_copy_one(
+    args: &Commands,
+    dest_override: Option<&std::path::Path>,
+    cleanup: Option<&mut crate::app::move_cleanup::MoveCleanupPlan>,
+) -> Result<()> {
     use crate::core::remote::parse_remote_path;
     crate::core::interrupt::check()?;
 
@@ -222,18 +269,11 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
     }
     let preserve_links = args.is_no_deref() || matches!(args, Commands::Move { .. });
 
-    if let Some(mode) = args.get_reflink_mode() {
-        validate_mode(&mode, "reflink")?;
-    }
-    if let Some(mode) = args.get_sparse_mode() {
-        validate_mode(&mode, "sparse")?;
-    }
-
     for src in sources {
         validate_source_kind(src, preserve_links)?;
     }
 
-    check_basename_collisions(sources, args.is_force())?;
+    check_source_collisions(sources, dest, args)?;
 
     let dest_str = dest.to_string_lossy();
     let remote_dest = parse_remote_path(&dest_str);
@@ -242,9 +282,11 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
         .any(|s| parse_remote_path(&s.to_string_lossy()).is_some());
 
     if remote_dest.is_some() || any_remote_source {
-        return handle_remote_copy(args, sources, dest, &excludes).await;
+        return handle_remote_copy(args, sources, dest, &excludes, cleanup.as_deref()).await;
     }
 
+    crate::ui::operation::set_backend("local");
+    crate::ui::operation::observe_local_pair(sources, dest);
     if !args.is_recursive() {
         let verb = if matches!(args, Commands::Move { .. }) {
             "move"
@@ -273,7 +315,19 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
 
     let needs_overwrite_prompt = args.is_force() && args.should_prompt_for_overwrite();
 
-    if needs_overwrite_prompt || args.is_dry_run() {
+    // Contents operands can overlap other sources below their basenames.
+    // Validate their full mapping before allowing any concurrent writers.
+    let merging = sources.len() > 1
+        && sources
+            .iter()
+            .any(|src| commands::copy::copies_directory_contents(src));
+    // A tree from a different volume can have names that alias on this
+    // destination. Resolve all such aliases before an overwriting pipeline.
+    let check_names = args.is_recursive()
+        && args.can_replace_target()
+        && crate::core::destination::NameRules::local(dest)
+            != crate::core::destination::NameRules::Exact;
+    if needs_overwrite_prompt || args.is_dry_run() || merging || check_names || cleanup.is_some() {
         let first_display = first_display_name(sources);
         let early = if !args.is_dry_run() {
             start_scanning_runner(args, "Copying", first_display.as_deref())?
@@ -287,6 +341,10 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
             args.is_recursive(),
             preserve_links,
             &excludes,
+            cleanup
+                .as_deref()
+                .map(|plan| plan.local_inventory())
+                .transpose()?,
         )
         .await
         {
@@ -299,29 +357,24 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
             }
         };
 
-        if args.is_force()
-            && !args.is_dry_run()
-            && !plan.overwrites.is_empty()
-            && args.should_prompt_for_overwrite()
-            && !confirm_overwrite(&plan.overwrites)?
-        {
-            if let Some(r) = early {
-                r.finish_with_error("cancelled by user");
-            }
-            return Err(BcmrError::Cancelled.into());
-        }
+        let approval = (needs_overwrite_prompt && !args.is_dry_run())
+            .then(|| plan.confirm_overwrites())
+            .transpose()?;
 
         if args.is_dry_run() {
             if !is_json_mode() {
                 println!("DRY RUN MODE: No changes will be made.\n");
-                commands::copy::dry_run_plan(&plan, args)?;
+            }
+            commands::copy::dry_run_plan(&plan, args)?;
+            if !is_json_mode() {
                 println!(
-                    "\nSummary: {} sources, {}",
+                    "\nSummary: {} source{}, {}",
                     sources.len(),
+                    if sources.len() == 1 { "" } else { "s" },
                     format_bytes(plan.total_size as f64)
                 );
             }
-            return commands::remote_copy::finish_json_operation("Copying (dry run)");
+            return Ok(());
         }
 
         crate::core::interrupt::check()?;
@@ -337,14 +390,14 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
         let result = commands::copy::execute_plan(
             &plan,
             args,
-            runner.inc_callback(),
-            runner.file_callback(),
-            runner.reflink_callback(),
+            &runner,
+            cleanup.map(|plan| plan.local_mut()),
+            approval.as_ref(),
         )
         .await;
 
         if let Err(e) = result {
-            return runner.finish_err(e.to_string());
+            return runner.finish_err(e.into());
         }
 
         runner.finish_ok()
@@ -365,37 +418,10 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
             runner.set_current_file(&display_name, 0);
         }
 
-        let total_cb = {
-            let h = runner.handle();
-            move |total: u64| h.set_total_bytes(total)
-        };
-        let scan_done_cb = {
-            let h = runner.handle();
-            move || h.set_scanning(false)
-        };
-        let files_found_cb = {
-            let h = runner.handle();
-            move |count: u64| h.set_files_found(count)
-        };
-
-        let result = commands::copy::pipeline_copy(
-            sources,
-            dest,
-            args,
-            &excludes,
-            commands::copy::PipelineCallbacks {
-                on_progress: runner.inc_callback(),
-                on_new_file: Box::new(runner.file_callback()),
-                on_total_update: Box::new(total_cb),
-                on_scan_complete: Box::new(scan_done_cb),
-                on_file_found: Box::new(files_found_cb),
-                on_reflink: Box::new(runner.reflink_callback()),
-            },
-        )
-        .await;
+        let result = commands::copy::pipeline_copy(sources, dest, args, &excludes, &runner).await;
 
         if let Err(e) = result {
-            return runner.finish_err(e.to_string());
+            return runner.finish_err(e.into());
         }
 
         runner.finish_ok()
@@ -403,10 +429,8 @@ async fn handle_copy_one(args: &Commands, dest_override: Option<&std::path::Path
 }
 
 pub(crate) async fn handle_move_command(args: &Commands) -> Result<()> {
-    let terminal = crate::ui::json::defer_move_result();
     handle_move_command_inner(args).await?;
     crate::core::interrupt::check()?;
-    terminal.finish_success()?;
     Ok(())
 }
 
@@ -419,7 +443,9 @@ async fn handle_move_command_inner(args: &Commands) -> Result<()> {
 
     if cm.to.is_empty() {
         if cm.paths.len() < 2 {
-            bail!("missing destination — pass at least <SRC> <DEST> or use --to <DEST>");
+            bail!(BcmrError::InvalidInput(
+                "missing destination — pass at least <SRC> <DEST> or use --to <DEST>".into()
+            ));
         }
         validate_named_move_sources(&cm.paths[..cm.paths.len() - 1])?;
         return handle_move_one(args).await;
@@ -431,22 +457,35 @@ async fn handle_move_command_inner(args: &Commands) -> Result<()> {
     if sources.is_empty() {
         return Ok(());
     }
-    check_move_collisions(&sources)?;
-    let cleanup = if args.is_dry_run() {
+    for dest in &cm.to {
+        check_source_collisions(&sources, dest, args)?;
+    }
+    let mut cleanup = if args.is_dry_run() {
         None
     } else {
         Some(crate::app::move_cleanup::MoveCleanupPlan::capture(&sources, &excludes).await?)
     };
 
     let mut failures = 0usize;
-    for dest in &cm.to {
-        if !is_json_mode() && !args.is_quiet() {
-            eprintln!("→ moving to {}", dest.display());
+    for (index, dest) in cm.to.iter().enumerate() {
+        if !is_json_mode() && !args.is_quiet() && !crate::ui::operation::live() {
+            eprintln!("→ moving to {}", terminal_path(dest));
         }
-        if let Err(e) = handle_copy_one(args, Some(dest)).await {
+        crate::ui::operation::start_target(index);
+        let result = handle_copy_one(args, Some(dest), cleanup.as_mut()).await;
+        if is_json_mode() {
+            crate::ui::json::emit_target(index, dest, result.as_ref().err())?;
+        }
+        if let Err(e) = result {
             crate::core::interrupt::check()?;
             failures += 1;
-            eprintln!("Error moving to {}: {}", dest.display(), e);
+            if !is_json_mode() {
+                eprintln!(
+                    "Error moving to {}: {}",
+                    terminal_path(dest),
+                    terminal_text(&e.to_string())
+                );
+            }
         }
     }
     if failures > 0 {
@@ -458,6 +497,11 @@ async fn handle_move_command_inner(args: &Commands) -> Result<()> {
     }
 
     if args.is_dry_run() {
+        if is_json_mode() {
+            for src in sources {
+                crate::ui::json::emit_path_plan("remove_source", &src, None, "path", None)?;
+            }
+        }
         return Ok(());
     }
 
@@ -500,7 +544,11 @@ fn validate_named_move_sources(sources: &[std::path::PathBuf]) -> Result<()> {
                     std::path::Component::RootDir | std::path::Component::Prefix(_)
                 )
             });
-        if last.is_empty() || matches!(last, "." | "..") || unnamed_root {
+        if last.is_empty()
+            || matches!(last, "." | "..")
+            || unnamed_root
+            || remote.as_ref().is_some_and(|r| r.is_home_shorthand())
+        {
             bail!(
                 "move requires a named source, not '{}'; no paths were moved",
                 source.display()
@@ -521,7 +569,7 @@ async fn handle_move_one(args: &Commands) -> Result<()> {
     if sources.is_empty() {
         return Ok(());
     }
-    check_move_collisions(sources)?;
+    check_source_collisions(sources, dest, args)?;
 
     for src in sources {
         validate_source_kind(src, true)?;
@@ -537,6 +585,8 @@ async fn handle_move_one(args: &Commands) -> Result<()> {
         return handle_remote_move(args, sources, dest, &excludes).await;
     }
 
+    crate::ui::operation::set_backend("local");
+    crate::ui::operation::observe_local_pair(sources, dest);
     if sources.len() > 1 && !crate::core::destination::local_is_directory(dest)? {
         bail!(
             "When moving multiple sources, destination '{}' must be an existing directory or end with a directory separator",
@@ -558,13 +608,14 @@ async fn handle_move_one(args: &Commands) -> Result<()> {
         Err(e)
     };
 
-    if args.is_force() {
-        let files_to_overwrite = match commands::r#move::check_overwrites(
+    let (total_size, source_sizes, approval) = if args.is_force() {
+        let plan = match commands::copy::plan_copy(
             sources,
             dest,
             args.is_recursive(),
-            args,
+            true,
             &excludes,
+            None,
         )
         .await
         {
@@ -572,36 +623,47 @@ async fn handle_move_one(args: &Commands) -> Result<()> {
             Err(e) => return bail_early(early, e.into()),
         };
 
-        if !files_to_overwrite.is_empty()
-            && !args.is_dry_run()
-            && args.should_prompt_for_overwrite()
-            && !confirm_overwrite(&files_to_overwrite)?
+        let approval = (args.should_prompt_for_overwrite() && !args.is_dry_run())
+            .then(|| plan.confirm_overwrites())
+            .transpose()?;
+        (plan.total_size, plan.source_sizes, approval)
+    } else {
+        match commands::r#move::source_sizes(
+            sources,
+            args.is_recursive(),
+            &excludes,
+            early.as_ref().map(ProgressRunner::handle),
+        )
+        .await
         {
-            return bail_early(early, BcmrError::Cancelled.into());
-        }
-    }
-
-    let total_size =
-        match commands::r#move::get_total_size(sources, args.is_recursive(), args, &excludes).await
-        {
-            Ok(v) => v,
+            Ok((total, sizes)) => (total, sizes, None),
             Err(e) => return bail_early(early, e.into()),
-        };
+        }
+    };
 
     if args.is_dry_run() {
         if !is_json_mode() {
             println!("DRY RUN MODE: No changes will be made.\n");
         }
 
-        for src in sources {
-            commands::r#move::move_path(src, dest, args, &excludes, |_| {}, |_, _| {}, || {})
-                .await?;
+        for (src, &source_size) in sources.iter().zip(&source_sizes) {
+            commands::r#move::move_path(
+                src,
+                dest,
+                args,
+                &excludes,
+                &crate::ui::runner::ProgressHandle::silent(),
+                None,
+                source_size,
+            )
+            .await?;
         }
 
         if !is_json_mode() {
             println!(
-                "\nSummary: {} sources, {}",
+                "\nSummary: {} source{}, {}",
                 sources.len(),
+                if sources.len() == 1 { "" } else { "s" },
                 format_bytes(total_size as f64)
             );
         }
@@ -617,25 +679,39 @@ async fn handle_move_one(args: &Commands) -> Result<()> {
         args.is_quiet(),
     )?;
 
-    for src in sources {
-        let result = commands::r#move::move_path(
+    // A native rename does not read the payload for a BLAKE3 comparison.
+    // A cross-device or merged move actually copied and verified its files.
+    use commands::r#move::MoveOutcome;
+    let mut renamed = false;
+    let mut copied = false;
+    runner.set_verify_mode(false);
+    runner.set_total_items(sources.len());
+    for (src, source_size) in sources.iter().zip(source_sizes) {
+        crate::core::interrupt::check()?;
+        match commands::r#move::move_path(
             src,
             dest,
             args,
             &excludes,
-            runner.inc_callback(),
-            runner.file_callback(),
-            runner.reflink_callback(),
+            &runner,
+            approval.as_ref(),
+            source_size,
         )
-        .await;
-
-        if let Err(e) = result {
-            if !is_json_mode() {
-                eprintln!("Error moving '{}': {}", src.display(), e);
+        .await
+        {
+            Ok(MoveOutcome::Renamed) => renamed = true,
+            Ok(MoveOutcome::CopiedFiles) => copied = true,
+            Ok(MoveOutcome::NoFilePayload) => {}
+            Err(e) => {
+                runner.finish_with_error(&e.to_string());
+                return Err(
+                    anyhow::Error::new(e).context(format!("Error moving '{}'", src.display()))
+                );
             }
-            return runner.finish_err(format!("Error moving '{}': {}", src.display(), e));
         }
+        runner.inc_items_processed();
     }
+    runner.set_verify_mode(args.is_verify() && copied && !renamed);
 
     runner.finish_ok()
 }
@@ -653,13 +729,15 @@ async fn handle_remote_move(
     } else {
         Some(crate::app::move_cleanup::MoveCleanupPlan::capture(sources, excludes).await?)
     };
-    handle_remote_copy(args, sources, dest, excludes).await?;
+    handle_remote_copy(args, sources, dest, excludes, cleanup.as_ref()).await?;
 
     if args.is_dry_run() {
-        if !is_json_mode() {
-            for src in sources {
-                let label = src.to_string_lossy();
-                print_dry_run(ActionType::Remove, &format!("source {}", label), None);
+        for src in sources {
+            let label = src.to_string_lossy();
+            if is_json_mode() {
+                crate::ui::json::emit_path_plan("remove_source", src, None, "path", None)?;
+            } else {
+                print_dry_run(ActionType::Remove, &format!("source {}", label), None)?;
             }
         }
         return Ok(());
@@ -685,14 +763,10 @@ pub(crate) async fn handle_remove_command(args: &Commands) -> Result<()> {
     for p in paths {
         match parse_remote_path(&p.to_string_lossy()) {
             Some(mut r) => {
-                r.reject_unsafe()?;
-                if matches!(
-                    r.path.trim_end_matches('/').rsplit('/').next(),
-                    Some("." | "..")
-                ) {
-                    bail!("Cannot remove '{}': refusing a path ending in '.' or '..'; name the directory itself; no paths were removed", r.display());
-                }
+                r.validate_removal()?;
                 r.expand_tilde().await?;
+                r.validate_removal()?;
+                r.path.truncate(r.path.trim_end_matches('/').len());
                 remote_paths.push(r);
             }
             None => local_paths.push(p.clone()),
@@ -711,16 +785,40 @@ pub(crate) async fn handle_remove_command(args: &Commands) -> Result<()> {
     // Validate the entire local selection before deleting any remote operand.
     // Reuse this plan below, so mixed operations cannot mutate a remote and then
     // discover an invalid or unreadable local path.
+    if !local_paths.is_empty() {
+        crate::ui::operation::set_backend("local");
+    }
+    let first_display = first_display_name(&local_paths);
+    let early = if args.is_dry_run() || local_paths.is_empty() {
+        None
+    } else {
+        start_scanning_runner(args, "Removing", first_display.as_deref())?
+    };
     let files_to_remove =
         commands::remove::check_removes(&local_paths, args.is_recursive(), args, &excludes).await?;
 
+    // Collect both confirmations before mutating either side.
+    if !args.is_dry_run()
+        && !files_to_remove.is_empty()
+        && !args.is_force()
+        && !args.is_yes()
+        && !args.is_interactive()
+        && !confirm_removal(&files_to_remove)?
+    {
+        if let Some(r) = early {
+            r.finish_with_error("cancelled by user");
+        }
+        return Err(BcmrError::Cancelled.into());
+    }
+
     if !remote_paths.is_empty() {
+        crate::ui::operation::plan_remote_removals(remote_paths.len());
         if args.is_dry_run() {
             if !is_json_mode() {
                 println!("DRY RUN MODE: No changes will be made.\n");
             }
             for r in &remote_paths {
-                print_dry_run(ActionType::Remove, &r.display(), None);
+                print_dry_run(ActionType::Remove, &r.display(), None)?;
             }
         } else {
             if !args.is_force()
@@ -732,32 +830,29 @@ pub(crate) async fn handle_remove_command(args: &Commands) -> Result<()> {
             let recursive = args.is_recursive();
             let force = args.is_force();
             let dir_only = args.is_dir_only();
+            // Discover all transports first. An unreachable second host
+            // should not cause the first host to lose its selected files.
             for r in &remote_paths {
-                remote_remove(r, recursive, force, dir_only).await?;
-                if args.is_verbose() && !args.is_quiet() && !is_json_mode() {
-                    println!("removed {}", r.display());
+                let sftp = crate::core::remote::backend::is_sftp(&r.ssh_target()).await?;
+                if sftp && crate::core::remote::backend::automatic() {
+                    crate::ui::operation::record_fallback("exec_unavailable");
                 }
+                crate::ui::operation::set_backend(if sftp { "sftp" } else { "ssh" });
             }
-            if !is_json_mode() && !args.is_quiet() {
-                println!(
-                    "Removed {} remote path{}",
-                    remote_paths.len(),
-                    if remote_paths.len() == 1 { "" } else { "s" }
-                );
+            for r in &remote_paths {
+                crate::core::interrupt::check()?;
+                remote_remove(r, recursive, force, dir_only).await?;
+                crate::ui::operation::complete_remote_removal();
+                if args.is_verbose() && !args.is_quiet() && !is_json_mode() {
+                    println!("removed {}", terminal_text(&r.display()));
+                }
             }
         }
 
         if local_paths.is_empty() {
-            return commands::remote_copy::finish_json_operation(if args.is_dry_run() {
-                "Removing (dry run)"
-            } else {
-                "Removing"
-            });
+            return Ok(());
         }
     }
-
-    let first_display = first_display_name(&local_paths);
-    let early = start_scanning_runner(args, "Removing", first_display.as_deref())?;
 
     if args.is_dry_run() {
         if !is_json_mode() && remote_paths.is_empty() {
@@ -768,56 +863,24 @@ pub(crate) async fn handle_remove_command(args: &Commands) -> Result<()> {
         let file_count = files_to_remove.iter().filter(|f| !f.is_dir).count();
         let dir_count = files_to_remove.iter().filter(|f| f.is_dir).count();
 
-        crate::core::interrupt::check()?;
-        let runner = resume_or_new_runner(
-            early,
-            args,
-            "Removing",
-            first_display.as_deref(),
-            total_size,
-            true,
-        )?;
-        let result = commands::remove::remove_paths(
-            &local_paths,
-            args,
-            &excludes,
-            runner.handle(),
-            runner.inc_callback(),
-            Box::new(runner.file_callback()),
-            files_to_remove.len(),
-        )
-        .await;
-
-        match result {
-            Ok(()) => {
-                runner.finish_ok()?;
-            }
-            Err(e) => {
-                runner.finish_with_error(&e.to_string());
-                return Err(e.into());
-            }
-        }
+        commands::remove::print_removal_plan(&files_to_remove)?;
 
         if !is_json_mode() {
-            print!("\nSummary: {} files", file_count);
+            print!(
+                "\nSummary: {file_count} file{}",
+                if file_count == 1 { "" } else { "s" }
+            );
             if dir_count > 0 {
-                print!(", {} directories", dir_count);
+                let noun = if dir_count == 1 {
+                    "directory"
+                } else {
+                    "directories"
+                };
+                print!(", {dir_count} {noun}");
             }
             println!(", {}", format_bytes(total_size as f64));
         }
         return Ok(());
-    }
-
-    if !files_to_remove.is_empty()
-        && !args.is_force()
-        && !args.is_yes()
-        && !args.is_interactive()
-        && !confirm_removal(&files_to_remove)?
-    {
-        if let Some(r) = early {
-            r.finish_with_error("cancelled by user");
-        }
-        return Err(BcmrError::Cancelled.into());
     }
 
     let total_size: u64 = files_to_remove.iter().map(|f| f.size).sum();
@@ -831,13 +894,10 @@ pub(crate) async fn handle_remove_command(args: &Commands) -> Result<()> {
     )?;
 
     let result = commands::remove::remove_paths(
-        &local_paths,
+        &files_to_remove,
         args,
-        &excludes,
+        !excludes.is_empty(),
         runner.handle(),
-        runner.inc_callback(),
-        Box::new(runner.file_callback()),
-        files_to_remove.len(),
     )
     .await;
 
@@ -853,8 +913,13 @@ pub(crate) async fn handle_remove_command(args: &Commands) -> Result<()> {
 pub(crate) async fn handle_check_command(args: &Commands) -> Result<output::CheckResult> {
     let excludes = args.compile_excludes()?;
     let (sources, dest) = args.get_sources_and_dest().map_err(anyhow::Error::msg)?;
-    let no_hash = matches!(args, Commands::Check { no_hash: true, .. });
-    Ok(commands::check::run(sources, dest, args.is_recursive(), &excludes, no_hash).await?)
+    use commands::check::Comparison;
+    let comparison = match args {
+        Commands::Check { no_hash: true, .. } => Comparison::Metadata,
+        Commands::Check { checksum: true, .. } => Comparison::Checksum,
+        _ => Comparison::Auto,
+    };
+    commands::check::run(sources, dest, args.is_recursive(), &excludes, comparison).await
 }
 
 pub(crate) fn handle_init_command(args: &Commands) -> Result<()> {
@@ -898,6 +963,8 @@ mod tests {
             "tree/.///",
             "tree/../",
             "host:/",
+            "host:~",
+            "host:~user///",
             "host:tree/.",
             "host:tree/../",
         ] {
@@ -928,6 +995,8 @@ mod tests {
             "tree/../named",
             "/tmp/named/",
             ".hidden",
+            "host:~/named",
+            "host:~user/named",
             "host:../named",
             "host:/tmp/named/",
         ] {
