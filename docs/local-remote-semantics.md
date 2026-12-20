@@ -68,7 +68,7 @@ setgid bits. Native renames keep the original object.
 ## Unified behavior
 
 - `-p` finalizes root, nested and empty directory permissions and times after content, deepest first.
-- Exclusions match source spellings and source-relative paths, prune ancestor subtrees, and apply to totals, preview, directory creation, payloads and move cleanup.
+- Exclusions match source spellings and source-relative paths, prune ancestor subtrees, and apply to totals, preview, directory creation, payloads and move cleanup. On Windows, local paths also match patterns written with `/` separators. On Unix, a backslash remains a literal filename character.
 - Copy follows file and directory links by default; `--no-deref` preserves links locally and in both remote directions, including dangling links. When following links, dangling targets and cycles fail explicitly; excluded links are not followed. Serve root confinement applies to followed descendants.
 - Move preserves link identity and never removes link targets, even when the source spelling ends in directory separators. Existing directory targets merge with the same leaf overwrite rules. Native no-replace rename protects concurrent local targets.
 - Forced overwrite requires the same approval locally and remotely. Use `-f -y` for unattended replacement. Declining cancels move cleanup; dry-run never requests overwrite approval.

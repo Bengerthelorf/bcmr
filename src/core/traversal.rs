@@ -193,7 +193,12 @@ pub fn is_excluded(path: &Path, excludes: &[regex::Regex]) -> bool {
         return false;
     }
     let path_str = path.to_string_lossy();
-    excludes.iter().any(|re| re.is_match(&path_str))
+    let matches = |candidate: &str| excludes.iter().any(|pattern| pattern.is_match(candidate));
+    #[cfg(windows)]
+    if path_str.contains('\\') {
+        return matches(&path_str) || matches(&path_str.replace('\\', "/"));
+    }
+    matches(&path_str)
 }
 
 pub fn walk(
@@ -233,6 +238,22 @@ mod tests {
         let excludes = vec![regex::Regex::new(r"\.log$").unwrap()];
         assert!(is_excluded(Path::new("file.log"), &excludes));
         assert!(!is_excluded(Path::new("file.txt"), &excludes));
+    }
+
+    #[test]
+    fn exclusions_match_portable_and_native_separators() {
+        let root = Path::new("src");
+        let nested = root.join("group").join("logs").join("file");
+        for pattern in [r"^group/logs$", r"^src/group/logs$"] {
+            let excludes = [regex::Regex::new(pattern).unwrap()];
+            assert!(is_copy_excluded(root, &nested, &excludes));
+            assert!(!is_copy_excluded(root, &root.join("logs"), &excludes));
+        }
+        let portable = [regex::Regex::new(r"^group/logs$").unwrap()];
+        let native = [regex::Regex::new(r"^group\\logs$").unwrap()];
+        let backslash = Path::new(r"group\logs");
+        assert!(is_excluded(backslash, &native));
+        assert_eq!(is_excluded(backslash, &portable), cfg!(windows));
     }
 
     #[test]

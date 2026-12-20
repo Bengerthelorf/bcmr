@@ -31,6 +31,7 @@ class TmuxInlineTests(unittest.TestCase):
             (self.local / name).mkdir()
         (self.local / "notes.md").write_text("seed")
         self.send('export TERM=tmux-256color; PS1="❯ "')
+        self.wait_for(lambda value: value.endswith("❯"))
         self.send("ls")
         self.wait_for(lambda value: "notes.md" in value and value.endswith("❯"))
 
@@ -102,6 +103,7 @@ class TmuxInlineTests(unittest.TestCase):
         for index in range(4):
             (source / f"0{index}_山间清晨.mov").write_bytes(os.urandom(256 * 1024))
         self.send("seq 30")
+        self.wait_for(lambda value: value.endswith("29\n30\n❯"))
         self.send("bcmr copy -rV -j4 --progress=tui --bandwidth-limit=300KiB footage archive/")
         live = self.wait_for(lambda value: "4 active" in value and value.count("山间清晨") == 4)
         self.assertEqual(live.count("├─"), 3)
@@ -150,8 +152,9 @@ class TmuxInlineTests(unittest.TestCase):
         for index in range(4):
             (source / f"{index}_山间清晨.mov").write_bytes(os.urandom(144 * 1024))
         self.send("clear")
+        self.wait_for(lambda value: value == "❯")
         self.send("ls")
-        self.wait_for(lambda value: "notes.md" in value and value.endswith("❯"))
+        self.wait_for(lambda value: value.startswith("❯ ls\n") and "notes.md" in value and value.endswith("❯"))
         self.send("bcmr copy -rV -j4 --bandwidth-limit=224KiB raw archive/")
         self.wait_for(lambda value: "4 active" in value and "├─" in value)
         self.resize(80, 16)
