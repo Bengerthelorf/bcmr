@@ -406,13 +406,12 @@ impl Drop for ProgressRunner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     // A real SIGINT must run in a subprocess: the regression calls exit(130),
     // so testing it inside the parent test runner would kill unrelated tests.
-    #[cfg(unix)]
     #[test]
     fn finished_runners_do_not_handle_future_interrupts() {
         const CASE: &str = "BCMR_TEST_FINISHED_RUNNER_SIGNAL";
