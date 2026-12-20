@@ -200,10 +200,28 @@ pub(crate) fn state_dir(dir: &Path, create: bool) -> io::Result<()> {
 /// Check both the directory entry and opened object. Never block opening a
 /// FIFO, including one substituted between the two checks.
 pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    open_regular_with(path, std::fs::OpenOptions::new())
+}
+
+pub(crate) fn open_regular_for_touch(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES};
+        let mut options = std::fs::OpenOptions::new();
+        options.access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+        match open_regular_with(path, options) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            result => return result,
+        }
+    }
+    open_regular(path)
+}
+
+fn open_regular_with(path: &Path, mut options: std::fs::OpenOptions) -> io::Result<std::fs::File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::other("expected a regular state file"));
     }
-    let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {

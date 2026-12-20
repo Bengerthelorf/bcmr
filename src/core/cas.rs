@@ -660,10 +660,6 @@ fn local_path(hash: &[u8; 32], create: bool) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn local_blob(path: &Path) -> io::Result<std::fs::File> {
-    super::io::open_regular(path)
-}
-
 fn touch_local(file: &std::fs::File) {
     #[cfg(unix)]
     {
@@ -672,20 +668,24 @@ fn touch_local(file: &std::fs::File) {
             return;
         }
     }
+    #[cfg(windows)]
+    if !matches!(super::io::windows_link_count(file), Ok(1)) {
+        return;
+    }
     let _ = file.set_modified(SystemTime::now());
 }
 
 #[allow(dead_code)] // Retained local-CAS library API.
 pub fn has(hash: &[u8; 32]) -> bool {
     local_path(hash, false)
-        .and_then(|path| local_blob(&path))
+        .and_then(|path| super::io::open_regular(&path))
         .is_ok()
 }
 
 #[allow(dead_code)] // Retained local-CAS library API.
 pub fn read(hash: &[u8; 32]) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut file = local_blob(&local_path(hash, false)?)?;
+    let mut file = super::io::open_regular_for_touch(&local_path(hash, false)?)?;
     let mut data = Vec::new();
     file.read_to_end(&mut data)?;
     touch_local(&file);
@@ -696,7 +696,7 @@ pub fn read(hash: &[u8; 32]) -> io::Result<Vec<u8>> {
 pub fn write(hash: &[u8; 32], data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let dst = local_path(hash, true)?;
-    match local_blob(&dst) {
+    match super::io::open_regular_for_touch(&dst) {
         Ok(existing) => {
             touch_local(&existing);
             return Ok(());
@@ -711,7 +711,7 @@ pub fn write(hash: &[u8; 32], data: &[u8]) -> io::Result<()> {
     match tmp.persist_noclobber(&dst) {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
-            local_blob(&dst).map(|file| touch_local(&file))
+            super::io::open_regular_for_touch(&dst).map(|file| touch_local(&file))
         }
         Err(e) => Err(e.error),
     }
@@ -1029,12 +1029,37 @@ mod tests {
         filetime::set_file_mtime(path_for(&h_a), old).unwrap();
         filetime::set_file_mtime(path_for(&h_b), old).unwrap();
 
-        let _ = read(&h_a).unwrap();
+        let untouched = path_for(&h_b).metadata().unwrap().modified().unwrap();
+        assert_eq!(read(&h_a).unwrap(), payload);
+        assert!(path_for(&h_a).metadata().unwrap().modified().unwrap() > untouched);
 
         let _ = evict_to_cap(1024).unwrap();
         assert!(has(&h_a), "recently-read blob should win the LRU");
         assert!(!has(&h_b));
 
+        clear_root();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cache_hits_touch_only_unshared_blobs() {
+        let _guard = lock_cas();
+        let root = isolated_cas();
+        let key = unique_hash();
+        let path = path_for(&key);
+        let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        write(&key, b"cached").unwrap();
+        filetime::set_file_mtime(&path, old).unwrap();
+        write(&key, b"cached").unwrap();
+        assert!(filetime::FileTime::from_last_modification_time(&path.metadata().unwrap()) > old);
+
+        let alias = root.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        filetime::set_file_mtime(&alias, old).unwrap();
+        let before = alias.metadata().unwrap().modified().unwrap();
+        assert_eq!(read(&key).unwrap(), b"cached");
+        write(&key, b"cached").unwrap();
+        assert_eq!(alias.metadata().unwrap().modified().unwrap(), before);
         clear_root();
     }
 
