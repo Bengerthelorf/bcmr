@@ -28,31 +28,27 @@ locale: zh-Hant
 
 ## 判讀進度
 
-以下範例來自 96 欄和 38 欄的 tmux 實測。`fixture` 是迴路測試端。遠端準備或連線較慢時，`Preparing transfer` 或 `Connecting` 只顯示耗時，不猜測後端或百分比。
+以下是 BCMR v0.8.0 在 tmux 中的實錄，錄製時特意限速以便觀察。遠端準備或連線較慢時，`Preparing transfer` 或 `Connecting` 只顯示耗時，不猜測後端或百分比。
 
-```text
-❯ bcmr copy -V --bandwidth-limit=768KiB clip.mov exports/
-  ⠙ Copying  ━━━━━━━━━━━━━━━━━━━━───────────────────────────────   40%    787 KiB/s   ETA 00:02
-    832 KiB / 2 MiB · 00:01 elapsed · BLAKE3 pending · clip.mov                           Local
-```
+[![96 欄下單檔本機複製只佔兩列，顯示速度、ETA 與待驗證的 BLAKE3 狀態。](../images/inline-single.png)](../images/inline-single.png)
 
 介面稍後才出現，避免快速複製時閃爍。總量未知時，`Scanning` 顯示已找到的項目數。窄視窗會將速度與 ETA 放在另一列。無法估計時以橫線表示，不代表即將完成。
 
-```text
-  ⠹ Copying  ━━━━━━━───────────   43%
-    765 KiB/s               ETA 00:02
-    896 KiB / 2 MiB             Local
+[![38 欄下速度和 ETA 移到進度條下方，位元組數和 Local 仍然可見。](../images/inline-compact.png)](../images/inline-compact.png)
+
+[![96 欄下透過 Direct 平行下載四個檔案，總進度下方依檔案列出進度和速度。](../images/inline-parallel.png)](../images/inline-parallel.png)
+
+[觀看錄影](../images/demo.gif) · `fixture` 是本機迴路測試端，範例限速 4 MiB/s。
+
+<details>
+<summary>查看錄製指令</summary>
+
+```sh
+bcmr copy -V --bandwidth-limit=2MiB clip.mov exports/
+bcmr copy -rV -P 4 --direct=direct --bandwidth-limit=4MiB fixture:footage ./archive/
 ```
 
-```text
-❯ bcmr copy -rV -P 4 --direct=direct --bandwidth-limit=2MiB fixture:footage ./archive/
-  ⠹ Downloading  ━━━━━━━━━━━━━━━━━━━━━━━━────────────────   61%    2.0 MiB/s          ETA 00:01
-  │ 2.3 / 3.8 MiB · 0 / 4 files · BLAKE3 pending                              Direct · 4 active
-  ├─ drone/052_valley-flight.mov             ━━━━━━──────   54%    509 KiB/s
-  ├─ drone/051_coastline.mov                 ━━━━━━━─────   64%    552 KiB/s
-  ├─ camera-b/050_山间清晨.mov               ━━━━━━━─────   61%    495 KiB/s
-  └─ camera-a/049_sunrise.mov                ━━━━━━━─────   65%    462 KiB/s
-```
+</details>
 
 第一列是目前傳輸的總進度，第二列顯示邏輯大小、已完成項目和實際使用的後端。要求 Direct 不代表已連上 Direct。後端回報降級時會標明 `fallback`。平行傳輸最多展開六列明細，視窗較矮時減少列數，實際作業數可能更多。檔名依終端機顯示寬度截短。若兩列截短後同名，會盡量保留可區分兩者的部分，例如鏡頭編號或上層目錄名稱的末尾。控制字元會跳脫。大幅縮小視窗時，終端機本身可能將先前的列重新排入捲動記錄。
 
@@ -61,7 +57,7 @@ locale: zh-Hant
 **100% 不等於成功。** `Finalizing` 時可能仍在驗證、發布檔案或收尾。`BLAKE3 pending` 表示已要求驗證，`Verifying BLAKE3` 表示已回報正在驗證。只有最終結果能確認成功。
 
 ```text
-  ✓ Downloaded 4 files · 3.8 MiB · 2.17s · avg 1.7 MiB/s · Direct · BLAKE3 verified
+  ✓ Downloaded 4 files · 24 MiB · 8.02s · avg 3.0 MiB/s · Direct · BLAKE3 verified
 ```
 
 ## 摘要與中斷

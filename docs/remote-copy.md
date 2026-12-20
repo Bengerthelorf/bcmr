@@ -174,7 +174,7 @@ Hosts run sequentially. A failed host does not stop later hosts; the final summa
 Deployment checks the release archive against the matching SHA-256 manifest
 when downloading. It hashes the staged executable before invoking `--version`
 as the login user. A missing or mismatched checksum stops installation. The
-manifest and archive share the release channel. See [deploy](../commands/deploy.md).
+manifest and archive share the release channel. See [deploy](https://github.com/Bengerthelorf/bcmr/blob/main/commands/deploy.md).
 
 ### Verifying remote transfers
 

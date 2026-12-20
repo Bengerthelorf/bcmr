@@ -239,7 +239,7 @@ file → stdout payload moves through `splice(2)` with no userspace
 buffer. The server's `Ok` carries `hash: None`; clients that need
 end-to-end integrity get it via `-V` (re-hash dst client-side).
 
-![CAP_FAST data flow](/images/ablation/flow/wire_cap_fast.svg)
+![CAP_FAST data flow](../images/ablation/flow/wire_cap_fast.svg)
 
 The 4 MiB pipe buffer (set via `fcntl(F_SETPIPE_SZ)`) means each
 chunk needs one `splice` call from the file and one from the pipe
@@ -322,7 +322,7 @@ The mtime touch on `cas::write` and `cas::read` means a block hit
 during PUT N+1 stays warmer than untouched blocks from PUT N,
 matching the dev-loop pattern (re-upload the same artifact).
 
-![CAS LRU timeline](/images/ablation/flow/wire_cas_lru.svg)
+![CAS LRU timeline](../images/ablation/flow/wire_cas_lru.svg)
 
 **Decision**: ship the LRU as default. The hit rate degrades
 gracefully as cap shrinks, and the `BCMR_CAS_CAP_MB=0` escape
@@ -850,7 +850,7 @@ Don't lift this table out of context without the qualifiers.
 | Decision | Measured Cost | Measured Benefit (workload) |
 |----------|-------------|-----------------|
 | Per-worker SSH | N× auth/CPU; serve pool forces independent TCP, while single-file uploads now open only one session | 4.58× scaling N=1→N=8 on host-L under load 93; bcmr N=8 beats `scp -r` by 24% on 10000 × 64 KiB (Exp 19) |
-| Serve protocol | 0 % (replaces SSH spawns) | Eliminates per-file process overhead (qualitative; measured at "~50 ms spawn vs ~0.1 ms frame" in [Serve Protocol Benefits](#serve-protocol-benefits)) |
+| Serve protocol | 0 % (replaces SSH spawns) | [Persistent sessions](../remote-copy.md#serve-protocol-accelerated-transfers) avoid starting a new SSH process for each file. |
 | Auto-skip wire compression | Negligible (LZ4 ~4 GB/s encode on random 4 MiB blocks) | Applies to all Data frames; per-block auto-skip keeps incompressible blocks raw |
 | Wire compression (Zstd-3) | ~320 MB/s encode, ~1 GB/s decode on Apple Silicon | 2.48--5.59× over uncompressed on 64 MiB source-text, ~10 MB/s WAN (Exp 12) |
 | `CAP_DEDUP` repeat PUT | One file re-read client-side + hash all blocks | 32 % faster (18.9 → 12.9 s) on 64 MiB re-upload, ~10 MB/s WAN — savings match eliminated wire bytes |

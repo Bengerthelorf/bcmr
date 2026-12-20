@@ -128,7 +128,7 @@ bcmr deploy A100 4090 --path /usr/bin/bcmr --sudo
 
 `--sudo` 在标准输入和标准错误均连接终端时，通过原生 SSH 终端输入普通 sudo 密码。非交互环境和 `--json` 模式使用 `sudo -n`，缺少免密权限时明确报错。SSH 登录仍使用配置的密钥和批处理模式。
 
-部署下载的归档会比对同版本的 SHA-256 清单。安装前先校验暂存的可执行文件，再以登录用户身份检查版本。清单和文件来自同一渠道，不能独立证明发布者身份。详见 [deploy](../../commands/deploy.md)。
+部署下载的归档会比对同版本的 SHA-256 清单。安装前先校验暂存的可执行文件，再以登录用户身份检查版本。清单和文件来自同一渠道，不能独立证明发布者身份。详见 [deploy](https://github.com/Bengerthelorf/bcmr/blob/main/commands/deploy.md)。
 
 serve 可以在远程计算已落盘内容的哈希。传统 SSH 和 SFTP 可能需要通过链路回读数据。
 

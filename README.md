@@ -16,7 +16,9 @@
 
 <br>
 
-![BCMR downloading four files in parallel under the command, then leaving one verified result](img/inline.svg)
+![BCMR downloads four files in parallel below the command, then leaves one BLAKE3-verified result](img/demo.gif)
+
+[Inline progress](https://app.snaix.homes/bcmr/docs/progress-display/) · Direct over loopback, capped at 4 MiB/s for the recording.
 
 <br>
 

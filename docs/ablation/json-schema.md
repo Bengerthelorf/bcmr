@@ -6,7 +6,7 @@ order: 8
 
 `--json` writes UTF-8 to stdout. Read one complete line at a time, parse by field
 name and allow additional fields. Validate each value with the
-[JSON Schema for v1](./bcmr-events.schema.json) (Draft 2020-12). It describes this
+[JSON Schema for v1](https://raw.githubusercontent.com/Bengerthelorf/bcmr/v0.8.0/docs/ablation/bcmr-events.schema.json) (Draft 2020-12). It describes this
 source tree. Older installed versions and old job logs can omit `schema_version`.
 
 Use a pipe for stdout, with stderr separate. Read through each LF byte and

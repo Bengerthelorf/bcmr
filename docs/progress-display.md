@@ -38,35 +38,31 @@ For this command, `--progress=plain` or a pipe replays the log as text;
 
 ## Read the live display
 
-The examples below are captures from a 96-column tmux pane and a 38-column pane.
-`fixture` is a loopback peer. On slower connections, `Preparing transfer` or
-`Connecting` shows elapsed time without guessing a backend or percentage.
+BCMR v0.8.0 in tmux, recorded with a bandwidth cap so you can follow each step.
+On slower connections, `Preparing transfer` or `Connecting` shows elapsed time
+without guessing a backend or percentage.
 
-```text
-❯ bcmr copy -V --bandwidth-limit=768KiB clip.mov exports/
-  ⠙ Copying  ━━━━━━━━━━━━━━━━━━━━───────────────────────────────   40%    787 KiB/s   ETA 00:02
-    832 KiB / 2 MiB · 00:01 elapsed · BLAKE3 pending · clip.mov                           Local
-```
+[![A single local copy at 96 columns: two progress rows show the speed, ETA, and pending BLAKE3 check.](./images/inline-single.png)](./images/inline-single.png)
 
 A short delay avoids flashing a bar for a fast copy. `Scanning` counts entries
 before the total is known. A narrow window moves speed and ETA onto their own
 row. An unavailable estimate is a dash, not a promise of immediate completion.
 
-```text
-  ⠹ Copying  ━━━━━━━───────────   43%
-    765 KiB/s               ETA 00:02
-    896 KiB / 2 MiB             Local
+[![At 38 columns the speed and ETA move below the progress bar. The byte count and Local stay visible.](./images/inline-compact.png)](./images/inline-compact.png)
+
+[![Four parallel downloads at 96 columns, with a shared progress bar, individual file speeds and Direct as the active backend.](./images/inline-parallel.png)](./images/inline-parallel.png)
+
+[Watch the recording](./images/demo.gif) · `fixture` is a loopback peer, limited to 4 MiB/s for this example.
+
+<details>
+<summary>Commands used in the recording</summary>
+
+```sh
+bcmr copy -V --bandwidth-limit=2MiB clip.mov exports/
+bcmr copy -rV -P 4 --direct=direct --bandwidth-limit=4MiB fixture:footage ./archive/
 ```
 
-```text
-❯ bcmr copy -rV -P 4 --direct=direct --bandwidth-limit=2MiB fixture:footage ./archive/
-  ⠹ Downloading  ━━━━━━━━━━━━━━━━━━━━━━━━────────────────   61%    2.0 MiB/s          ETA 00:01
-  │ 2.3 / 3.8 MiB · 0 / 4 files · BLAKE3 pending                              Direct · 4 active
-  ├─ drone/052_valley-flight.mov             ━━━━━━──────   54%    509 KiB/s
-  ├─ drone/051_coastline.mov                 ━━━━━━━─────   64%    552 KiB/s
-  ├─ camera-b/050_山间清晨.mov               ━━━━━━━─────   61%    495 KiB/s
-  └─ camera-a/049_sunrise.mov                ━━━━━━━─────   65%    462 KiB/s
-```
+</details>
 
 The top bar covers the current transfer. The second row shows logical bytes,
 completed items and the backend actually used. A direct request is not proof
@@ -87,7 +83,7 @@ other work. `BLAKE3 pending` means a check was requested; `Verifying BLAKE3`
 indicates a reported check in progress. Only the command result can confirm it.
 
 ```text
-  ✓ Downloaded 4 files · 3.8 MiB · 2.17s · avg 1.7 MiB/s · Direct · BLAKE3 verified
+  ✓ Downloaded 4 files · 24 MiB · 8.02s · avg 3.0 MiB/s · Direct · BLAKE3 verified
 ```
 
 ## Results and interruptions

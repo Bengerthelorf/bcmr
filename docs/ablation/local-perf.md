@@ -109,7 +109,7 @@ always exists before its children try to open files inside it.
 `plan.entries` picking out `CreateDir` nodes is enough. The file
 stream then runs through `futures::stream::buffer_unordered(N)`.
 
-![Concurrent multi-file copy](/images/ablation/flow/local_concurrent_copy.svg)
+![Concurrent multi-file copy](../images/ablation/flow/local_concurrent_copy.svg)
 
 ## Experiment 10: Whole-Source BLAKE3 on the I/O Thread
 
@@ -171,7 +171,7 @@ inside one `tokio::task::spawn_blocking`. The session is returned
 through the join handle so the outer async function preserves the
 `&mut Option<Session>` contract.
 
-![spawn_blocking before vs after](/images/ablation/flow/local_spawn_blocking.svg)
+![spawn_blocking before vs after](../images/ablation/flow/local_spawn_blocking.svg)
 
 **Decision**: Ship the refactor. It's a 2.3x wall-clock win on
 Linux NVMe and ~1.7x on macOS APFS for the streaming path, with no

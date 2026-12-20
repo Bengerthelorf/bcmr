@@ -38,7 +38,7 @@ BLAKE3 achieves 1--5 GB/s on modern hardware (NEON / AVX-512), which **exceeds t
 
 ### Data Flow
 
-![SCC data flow](/images/ablation/flow/scc_dataflow.svg)
+![SCC data flow](../images/ablation/flow/scc_dataflow.svg)
 
 The two hashers run in lockstep: `src_hasher` accumulates a single
 BLAKE3 over the whole file (used for `-V` and for cross-run resume
@@ -50,7 +50,7 @@ for when the source hasher is skipped.
 
 The session file persists the copy state across crashes. It uses a compact binary format:
 
-![Session Layout](/images/ablation/session_layout.png)
+![Session Layout](../images/ablation/session_layout.png)
 
 For a file of $n$ bytes with block size $b = 4\,\text{MB}$:
 
@@ -63,7 +63,7 @@ $$|\text{session}| = 256 + 32 \cdot \lceil n / b \rceil \quad \text{bytes}$$
 | 100 GB | 25,600 | 800 KB | $7.6 \times 10^{-6}$ |
 | 1 TB | 262,144 | 8 MB | $7.6 \times 10^{-6}$ |
 
-![Session Overhead](/images/ablation/session_overhead.png)
+![Session Overhead](../images/ablation/session_overhead.png)
 
 The overhead converges to $32/b \approx 7.6 \times 10^{-6}$ as metadata becomes negligible.
 
@@ -71,7 +71,7 @@ The overhead converges to $32/b \approx 7.6 \times 10^{-6}$ as metadata becomes 
 
 The write ordering ensures a strict invariant:
 
-![Crash Safety](/images/ablation/crash_safety.png)
+![Crash Safety](../images/ablation/crash_safety.png)
 
 Let $S$ be the session and $B_k$ the $k$-th block on disk. After each checkpoint:
 
@@ -90,7 +90,7 @@ If a crash occurs at any point:
 
 No state can be reached where the session claims a block is complete but the block is not on disk.
 
-![Crash recovery state machine](/images/ablation/flow/scc_crash_safety.svg)
+![Crash recovery state machine](../images/ablation/flow/scc_crash_safety.svg)
 
 The two recovery branches that recopy a block are wasteful but
 correct; the only forbidden state ("session says k is durable, but
@@ -119,7 +119,7 @@ Since the source hash is computed inline during the copy, the `-V` verification 
 | New `-V`: copy+hash src, hash dst | 2R + 1W | $3n$ |
 | Saving | 1 full read eliminated | $n$ bytes, 25% of total |
 
-![I/O Complexity](/images/ablation/io_complexity.png)
+![I/O Complexity](../images/ablation/io_complexity.png)
 
 ### Durable Sync
 
@@ -147,7 +147,7 @@ All experiments use median of 3--5 runs. File data is pseudo-random (`(i*7+13) m
 
 **Method**: Copy files of size $n \in \{16, 64, 256, 512, 1024\}$ MB in three modes: (A) copy only, (B) copy + `hasher.update()`, (C) copy + hash + `hasher.clone()` per block.
 
-![BLAKE3 Throughput](/images/ablation/blake3_throughput.png)
+![BLAKE3 Throughput](../images/ablation/blake3_throughput.png)
 
 | Platform | BLAKE3 Throughput | Bottleneck |
 |----------|------------------|-----------|
@@ -178,7 +178,7 @@ Warm-cache results show 5--14% savings (page cache masks the eliminated read). W
 
 **Hypothesis**: $T_{\text{tail}} = \mathcal{O}(1)$ while $T_{\text{full}} = \mathcal{O}(k)$.
 
-![Resume Verification](/images/ablation/resume_verification.png)
+![Resume Verification](../images/ablation/resume_verification.png)
 
 | Written | Full Rehash (macOS / Linux) | Tail-Block | Speedup |
 |---------|---------------------------|------------|---------|
@@ -193,7 +193,7 @@ Tail-block verification is constant at ~5 ms (macOS) / ~1.8 ms (Linux) regardles
 
 **Hypothesis**: There exists an interval $I$ where the fsync overhead is acceptable ($<20\%$) and worst-case rework on crash is bounded.
 
-![Sync Interval](/images/ablation/sync_interval.png)
+![Sync Interval](../images/ablation/sync_interval.png)
 
 | Interval | macOS Overhead | Linux Overhead | Max Rework |
 |----------|---------------|----------------|------------|
@@ -208,7 +208,7 @@ Tail-block verification is constant at ~5 ms (macOS) / ~1.8 ms (Linux) regardles
 
 **Hypothesis**: `F_FULLFSYNC` costs negligibly more than `fsync` on Apple Silicon.
 
-![F_FULLFSYNC Comparison](/images/ablation/fsync_comparison.png)
+![F_FULLFSYNC Comparison](../images/ablation/fsync_comparison.png)
 
 | File Size | fsync | F_FULLFSYNC | Difference |
 |-----------|-------|-------------|-----------|
@@ -227,7 +227,7 @@ This conclusion was for the single-file case. The [Local Multi-File Performance]
 
 **Hypothesis**: The kernel fast path supports non-zero offsets for resume, avoiding userspace buffer copies.
 
-![copy_file_range Resume](/images/ablation/cfr_resume.png)
+![copy_file_range Resume](../images/ablation/cfr_resume.png)
 
 | File Size | read/write | copy_file_range | Speedup |
 |-----------|-----------|-----------------|---------|
@@ -241,7 +241,7 @@ This conclusion was for the single-file case. The [Local Multi-File Performance]
 
 ## Comparison with Prior Art
 
-![Tool Comparison](/images/ablation/tool_comparison.png)
+![Tool Comparison](../images/ablation/tool_comparison.png)
 
 | | cp | rsync | curl -C | aria2 | bcmr (SCC) |
 |---|---|---|---|---|---|

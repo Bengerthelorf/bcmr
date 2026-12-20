@@ -10,13 +10,15 @@
 &nbsp;
 [![Documentation](https://img.shields.io/badge/文档-查看_→-2ea44f?style=for-the-badge)](https://app.snaix.homes/bcmr/zh/)
 &nbsp;
-[![Homebrew](https://img.shields.io/badge/Homebrew-可用-orange?style=for-the-badge)](https://github.com/Bengerthelorf/bcmr#安装)
+[![Homebrew](https://img.shields.io/badge/Homebrew-可用-orange?style=for-the-badge)](#安装)
 
 [English](README.md)
 
 <br>
 
-![BCMR 在命令下方并行下载四个文件，完成后收起进度并保留一行校验结果](img/inline.svg)
+![BCMR 在命令下方并行下载四个文件，完成后收起进度并保留一行 BLAKE3 校验结果](img/demo.gif)
+
+[行内进度](https://app.snaix.homes/bcmr/zh/docs/progress-display/) · 本机回环 Direct 传输，录制时限速 4 MiB/s。
 
 <br>
 

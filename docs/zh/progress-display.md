@@ -28,31 +28,27 @@ locale: zh
 
 ## 怎样读进度
 
-以下示例来自 96 列和 38 列的 tmux 实测。`fixture` 是回环测试端。远端准备或连接较慢时，`Preparing transfer` 或 `Connecting` 只显示耗时，不猜测后端或百分比。
+以下是 BCMR v0.8.0 在 tmux 中的实录，录制时特意限速以便观察。远端准备或连接较慢时，`Preparing transfer` 或 `Connecting` 只显示耗时，不猜测后端或百分比。
 
-```text
-❯ bcmr copy -V --bandwidth-limit=768KiB clip.mov exports/
-  ⠙ Copying  ━━━━━━━━━━━━━━━━━━━━───────────────────────────────   40%    787 KiB/s   ETA 00:02
-    832 KiB / 2 MiB · 00:01 elapsed · BLAKE3 pending · clip.mov                           Local
-```
+[![96 列下单文件本地复制只占两行，显示速度、ETA 和待校验的 BLAKE3 状态。](../images/inline-single.png)](../images/inline-single.png)
 
 界面稍后才出现，避免快速复制时闪一下。总量未知时，`Scanning` 显示已找到的条目数。窄窗口会将速度和 ETA 放到单独一行。无法估算时显示横线，不把它当作即将完成。
 
-```text
-  ⠹ Copying  ━━━━━━━───────────   43%
-    765 KiB/s               ETA 00:02
-    896 KiB / 2 MiB             Local
+[![38 列下速度和 ETA 移到进度条下方，字节数和 Local 仍然可见。](../images/inline-compact.png)](../images/inline-compact.png)
+
+[![96 列下通过 Direct 并行下载四个文件，总进度下方按文件列出进度和速度。](../images/inline-parallel.png)](../images/inline-parallel.png)
+
+[观看录屏](../images/demo.gif) · `fixture` 是本机回环测试端，示例限速 4 MiB/s。
+
+<details>
+<summary>查看录制命令</summary>
+
+```sh
+bcmr copy -V --bandwidth-limit=2MiB clip.mov exports/
+bcmr copy -rV -P 4 --direct=direct --bandwidth-limit=4MiB fixture:footage ./archive/
 ```
 
-```text
-❯ bcmr copy -rV -P 4 --direct=direct --bandwidth-limit=2MiB fixture:footage ./archive/
-  ⠹ Downloading  ━━━━━━━━━━━━━━━━━━━━━━━━────────────────   61%    2.0 MiB/s          ETA 00:01
-  │ 2.3 / 3.8 MiB · 0 / 4 files · BLAKE3 pending                              Direct · 4 active
-  ├─ drone/052_valley-flight.mov             ━━━━━━──────   54%    509 KiB/s
-  ├─ drone/051_coastline.mov                 ━━━━━━━─────   64%    552 KiB/s
-  ├─ camera-b/050_山间清晨.mov               ━━━━━━━─────   61%    495 KiB/s
-  └─ camera-a/049_sunrise.mov                ━━━━━━━─────   65%    462 KiB/s
-```
+</details>
 
 第一行是当前传输的总进度，第二行显示逻辑大小、已完成条目和实际使用的后端。请求 Direct 不等于已连上 Direct。后端报告降级时会标明 `fallback`。并行传输最多展开六行明细，窗口较矮时减少行数，实际活动数可能更多。文件名按终端显示宽度截断。如果两行截断后重名，会尽量保留能区分它们的部分，如镜头编号或上级目录名的末尾。控制字符会被转义。大幅缩窗时，终端本身可能把先前的行重新排入滚动历史。
 
@@ -61,7 +57,7 @@ locale: zh
 **100% 不等于成功。** `Finalizing` 时可能仍在做校验、发布文件或收尾。`BLAKE3 pending` 表示请求了校验，`Verifying BLAKE3` 表示已报告正在校验。只有最终结果能确认成功。
 
 ```text
-  ✓ Downloaded 4 files · 3.8 MiB · 2.17s · avg 1.7 MiB/s · Direct · BLAKE3 verified
+  ✓ Downloaded 4 files · 24 MiB · 8.02s · avg 3.0 MiB/s · Direct · BLAKE3 verified
 ```
 
 ## 摘要与中断

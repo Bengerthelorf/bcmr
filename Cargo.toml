@@ -25,7 +25,7 @@ include = [
     "/README.md",
     "/README_zh.md",
     "/img/icon.svg",
-    "/img/inline.svg",
+    "/img/demo.gif",
     "/docs/ablation/bcmr-events.schema.json",
     "/docs/ablation/json-schema.md",
 ]
